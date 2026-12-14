@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// One indexed filesystem item.
 ///
@@ -23,18 +23,5 @@ impl Entry {
             Some(name) => name.to_string_lossy().into_owned(),
             None => self.path.display().to_string(),
         }
-    }
-
-    /// Path joined with the given base when the stored path is relative.
-    pub fn path_with_base(&self, base: &Path) -> PathBuf {
-        if self.path.is_absolute() {
-            self.path.clone()
-        } else {
-            base.join(&self.path)
-        }
-    }
-
-    pub fn is_directory_attr(&self) -> bool {
-        self.attributes.map(|a| a & 0x10 != 0).unwrap_or(false)
     }
 }

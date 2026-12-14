@@ -8,6 +8,7 @@ use everyrust::efu;
 use everyrust::model::Entry;
 use everyrust::scan;
 use everyrust::search::{self, SearchIndex, SearchOptions, SortKey};
+use rayon::prelude::*;
 
 /// mimalloc is much faster than the system allocator for the millions of
 /// small strings an index holds, especially when threads allocate at once.
@@ -80,7 +81,7 @@ struct Options {
 enum ParseOutcome {
     Help,
     Version,
-    Options(Options),
+    Options(Box<Options>),
 }
 
 fn main() {
@@ -105,7 +106,7 @@ fn run() -> Result<i32> {
             Ok(0)
         }
         Ok(ParseOutcome::Options(options)) => {
-            execute(options)?;
+            execute(*options)?;
             Ok(0)
         }
         Err(message) => {
@@ -184,7 +185,7 @@ fn parse_args(args: &[OsString]) -> std::result::Result<ParseOutcome, String> {
         }
     }
 
-    Ok(ParseOutcome::Options(options))
+    Ok(ParseOutcome::Options(Box::new(options)))
 }
 
 fn take_value(
@@ -215,7 +216,7 @@ fn execute(options: Options) -> Result<()> {
             eprintln!("scanning {} ...", root.display());
         }
         let mut entries = scan::scan(root)?;
-        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        entries.par_sort_by(|a, b| a.path.cmp(&b.path));
         efu::write_file_list(output, &entries)?;
         eprintln!("{} entries written to {}", entries.len(), output.display());
         return Ok(());
@@ -292,7 +293,11 @@ fn output(hits: &[Entry], options: &Options) -> Result<()> {
                 })
             })
             .collect();
-        println!("{}", serde_json::to_string_pretty(&values)?);
+        let stdout = std::io::stdout();
+        let mut writer = BufWriter::new(stdout.lock());
+        serde_json::to_writer_pretty(&mut writer, &values)?;
+        writeln!(writer)?;
+        writer.flush()?;
         return Ok(());
     }
 

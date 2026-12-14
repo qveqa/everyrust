@@ -188,7 +188,7 @@ where
             let first = block as u64 * records_per_block;
             let last = (first + records_per_block).min(records);
             match &layout.bitmap {
-                Some(bitmap) if first % 8 == 0 => {
+                Some(bitmap) if first.is_multiple_of(8) => {
                     let bytes = (first / 8) as usize..(last.div_ceil(8)) as usize;
                     bitmap.get(bytes).is_none_or(|bytes| bytes.iter().any(|&byte| byte != 0))
                 }
@@ -913,7 +913,7 @@ fn parse_record(number: u64, record: &mut [u8], block: u32, names: &mut Vec<u16>
                 }
                 let Some(bytes) = value.get(0x42..0x42 + 2 * usize::from(length)) else { continue };
                 let start = names.len() as u32;
-                names.extend(bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])));
+                names.extend(bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes));
                 file.name_size = file.name_size.or(le_u64(value, 0x30));
                 file.add_name(FileName {
                     parent,
@@ -983,24 +983,36 @@ impl Records {
 
     /// Joins extension records to their base records.
     fn merge_extensions(&mut self) {
-        let extensions: Vec<(u64, Vec<FileName>, Option<StandardInformation>, Option<u64>, Option<u64>)> = self
+        struct ExtensionRecord {
+            base: u64,
+            names: Vec<FileName>,
+            times: Option<StandardInformation>,
+            data_size: Option<u64>,
+            name_size: Option<u64>,
+        }
+
+        let extensions: Vec<ExtensionRecord> = self
             .iter()
             .filter(|record| record.base != 0)
-            .map(|record| {
-                (record.base, record.names().copied().collect(), record.times, record.data_size, record.name_size)
+            .map(|record| ExtensionRecord {
+                base: record.base,
+                names: record.names().copied().collect(),
+                times: record.times,
+                data_size: record.data_size,
+                name_size: record.name_size,
             })
             .collect();
-        for (base, names, times, data_size, name_size) in extensions {
-            let Some(record) = self.get_mut(base & RECORD_MASK) else { continue };
-            if record.base != 0 || record.sequence != (base >> 48) as u16 {
+        for ext in extensions {
+            let Some(record) = self.get_mut(ext.base & RECORD_MASK) else { continue };
+            if record.base != 0 || record.sequence != (ext.base >> 48) as u16 {
                 continue;
             }
-            for name in names {
+            for name in ext.names {
                 record.add_name(name);
             }
-            record.times = record.times.or(times);
-            record.data_size = record.data_size.or(data_size);
-            record.name_size = record.name_size.or(name_size);
+            record.times = record.times.or(ext.times);
+            record.data_size = record.data_size.or(ext.data_size);
+            record.name_size = record.name_size.or(ext.name_size);
         }
     }
 
@@ -1114,6 +1126,13 @@ fn build_nodes(blocks: Vec<Block>, record_count: u64, per_block: u64, root: &Pat
 /// Decodes a UTF-16 name into `text`. False when it is not valid Unicode.
 fn decode_name(name: &[u16], text: &mut String) -> bool {
     text.clear();
+    if name.iter().all(|&unit| unit < 0x80) {
+        text.reserve(name.len());
+        // SAFETY: every code unit is < 0x80, so truncating to u8 yields valid ASCII/UTF-8.
+        let vec = unsafe { text.as_mut_vec() };
+        vec.extend(name.iter().map(|&unit| unit as u8));
+        return true;
+    }
     for unit in char::decode_utf16(name.iter().copied()) {
         match unit {
             Ok(ch) => text.push(ch),
@@ -1136,7 +1155,7 @@ fn wide_to_os(name: &[u16]) -> OsString {
 /// Orders UTF-16 names by code point, which is the byte order of their
 /// UTF-8 (or WTF-8) form. Unpaired surrogates keep their own value.
 fn compare_names(left: &[u16], right: &[u16]) -> std::cmp::Ordering {
-    if left.iter().chain(right).all(|&unit| unit < 0xD800) {
+    if left.iter().all(|&unit| unit < 0xD800) && right.iter().all(|&unit| unit < 0xD800) {
         return left.cmp(right);
     }
     code_points(left).cmp(code_points(right))

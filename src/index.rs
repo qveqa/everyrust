@@ -14,11 +14,13 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
+use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use rayon::prelude::*;
 
+use crate::hash::{FastBuildHasher, FastHasher, FastMap};
 use crate::model::Entry;
 use crate::search::compare_paths;
 
@@ -195,14 +197,28 @@ impl Nodes {
     /// the list hang below a root path. Ids follow the path order.
     pub fn from_entries(entries: Vec<Entry>) -> Self {
         let count = entries.len();
-        let mut folders: HashMap<&OsStr, u32> = HashMap::new();
+        if count == 0 {
+            return Self::default();
+        }
+        let mut folders: FastMap<&OsStr, u32> =
+            HashMap::with_capacity_and_hasher(count / 8, FastBuildHasher::default());
+        let mut is_canonical_dir = vec![false; count];
+        let mut dir_bucket = vec![NONE; count];
+        let mut num_dirs = 0u32;
         for (id, entry) in entries.iter().enumerate() {
             if entry.is_dir {
-                folders.entry(entry.path.as_os_str()).or_insert(id as u32);
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    folders.entry(entry.path.as_os_str())
+                {
+                    slot.insert(id as u32);
+                    is_canonical_dir[id] = true;
+                    dir_bucket[id] = num_dirs;
+                    num_dirs += 1;
+                }
             }
         }
         let mut nodes = Self::with_capacity(count, count * 24);
-        let mut root_ids: HashMap<OsString, u32> = HashMap::new();
+        let mut root_ids: FastMap<&OsStr, u32> = FastMap::default();
         // Split paths and find parent folders in parallel; parents that are
         // not in the list become root paths afterwards.
         let split: Vec<(Option<u32>, &OsStr, &OsStr)> = entries
@@ -216,43 +232,82 @@ impl Nodes {
             })
             .collect();
         let mut parents = Vec::with_capacity(count);
+        let mut buckets = Vec::with_capacity(count);
         let mut names: Vec<&OsStr> = Vec::with_capacity(count);
         for &(folder, parent, name) in &split {
-            let parent = match folder {
-                Some(folder) => folder,
+            match folder {
+                Some(folder) => {
+                    parents.push(folder);
+                    buckets.push(dir_bucket[folder as usize]);
+                }
                 None => {
                     let next = root_ids.len() as u32;
-                    ROOT | *root_ids.entry(parent.to_owned()).or_insert(next)
+                    let root_id = *root_ids.entry(parent).or_insert(next);
+                    parents.push(ROOT | root_id);
+                    buckets.push(num_dirs + root_id);
                 }
-            };
-            parents.push(parent);
+            }
             names.push(name);
         }
         drop(split);
-        let mut roots: Vec<(OsString, u32)> = root_ids.into_iter().collect();
-        roots.sort_by_key(|(_, id)| *id);
-        let mut root_order: Vec<u32> = (0..roots.len() as u32).collect();
-        root_order.sort_by(|&a, &b| compare_paths(Path::new(&roots[a as usize].0), Path::new(&roots[b as usize].0)));
-        for (path, _) in &roots {
-            nodes.add_root(path.clone());
+        drop(folders);
+
+        let num_roots = root_ids.len();
+        let mut roots: Vec<(&OsStr, u32)> = root_ids.into_iter().collect();
+        roots.sort_by_key(|&(_, id)| id);
+        let mut root_order: Vec<u32> = (0..num_roots as u32).collect();
+        root_order.sort_by(|&a, &b| {
+            compare_paths(Path::new(roots[a as usize].0), Path::new(roots[b as usize].0))
+        });
+        for &(path, _) in &roots {
+            nodes.add_root(path.to_os_string());
         }
 
-        // Group by parent, sorted by name, then walk depth-first.
-        let mut sorted: Vec<u32> = (0..count as u32).collect();
-        sorted.par_sort_unstable_by_key(|&id| (parents[id as usize], id));
-        sorted.par_chunk_by_mut(|&a, &b| parents[a as usize] == parents[b as usize]).for_each(|group| {
+        // Group by parent bucket in O(N) using CSR counting sort, then sort each bucket in parallel.
+        let num_buckets = num_dirs as usize + num_roots;
+        let mut counts = vec![0u32; num_buckets];
+        for &bucket in &buckets {
+            counts[bucket as usize] += 1;
+        }
+        let mut offsets = Vec::with_capacity(num_buckets + 1);
+        let mut total = 0u32;
+        offsets.push(0);
+        for &c in &counts {
+            total += c;
+            offsets.push(total);
+        }
+        let mut write_pos = offsets[..num_buckets].to_vec();
+        let mut sorted = vec![0u32; count];
+        for (id, &bucket) in buckets.iter().enumerate() {
+            let pos = &mut write_pos[bucket as usize];
+            sorted[*pos as usize] = id as u32;
+            *pos += 1;
+        }
+        drop(write_pos);
+        drop(buckets);
+
+        let mut bucket_slices: Vec<&mut [u32]> = Vec::with_capacity(num_buckets);
+        let mut rest = sorted.as_mut_slice();
+        for &c in &counts {
+            let (head, tail) = rest.split_at_mut(c as usize);
+            if head.len() > 1 {
+                bucket_slices.push(head);
+            }
+            rest = tail;
+        }
+        bucket_slices.into_par_iter().for_each(|group| {
             group.sort_unstable_by(|&a, &b| {
-                names[a as usize].as_encoded_bytes().cmp(names[b as usize].as_encoded_bytes()).then_with(|| a.cmp(&b))
-            })
+                names[a as usize]
+                    .as_encoded_bytes()
+                    .cmp(names[b as usize].as_encoded_bytes())
+                    .then_with(|| a.cmp(&b))
+            });
         });
-        let range = |parent: u32| {
-            let start = sorted.partition_point(|&id| parents[id as usize] < parent);
-            let end = sorted.partition_point(|&id| parents[id as usize] <= parent);
-            (start, end)
-        };
+
+        let bucket_range = |bucket: usize| (offsets[bucket] as usize, offsets[bucket + 1] as usize);
         let mut new_id = vec![NONE; count];
         for root in root_order {
-            let mut stack = vec![range(ROOT | root)];
+            let mut stack = vec![bucket_range(num_dirs as usize + root as usize)];
             while let Some((next, end)) = stack.last_mut() {
                 if next == end {
                     stack.pop();
@@ -265,12 +320,12 @@ impl Nodes {
                     parent => Parent::Node(new_id[parent as usize]),
                 };
                 new_id[old] = nodes.push(parent, names[old], entries[old].meta(), None);
-                if entries[old].is_dir && folders.get(entries[old].path.as_os_str()) == Some(&(old as u32)) {
-                    stack.push(range(old as u32));
+                if is_canonical_dir[old] {
+                    stack.push(bucket_range(dir_bucket[old] as usize));
                 }
             }
         }
-        drop((folders, names, sorted));
+        drop((names, sorted));
         // Freeing the paths takes a while; do it on another thread.
         std::thread::spawn(move || drop(entries));
         nodes
@@ -300,11 +355,11 @@ pub struct SearchIndex {
     /// Record number to first node, when records are known.
     by_record: Vec<u32>,
     /// More nodes of the same record (hard links), by record.
-    more_links: HashMap<u32, Vec<u32>>,
+    more_links: FastMap<u32, Vec<u32>>,
     /// The record of the volume root folder and its root number.
     root_record: Option<(u32, u32)>,
     /// (parent, name hash) to node, built on the first path lookup.
-    children: Option<HashMap<(u32, u64), u32>>,
+    children: Option<FastMap<(u32, u64), u32>>,
     dead: usize,
     /// Whether a batch of changes is running (see [`Self::start_batch`]).
     batch: bool,
@@ -334,7 +389,14 @@ impl SearchIndex {
             .into_par_iter()
             .map(|chunk| {
                 let range = chunk * CHUNK..((chunk + 1) * CHUNK).min(count);
-                let mut text = String::with_capacity(range.len() * 20);
+                let byte_cap = if range.is_empty() {
+                    0
+                } else {
+                    let start = nodes.name_at[range.start] as usize;
+                    let last = range.end - 1;
+                    (nodes.name_at[last] as usize + nodes.name_len[last] as usize).saturating_sub(start)
+                };
+                let mut text = String::with_capacity(byte_cap);
                 let mut at = Vec::with_capacity(range.len());
                 let mut len = Vec::with_capacity(range.len());
                 for id in range {
@@ -371,7 +433,7 @@ impl SearchIndex {
             root_lower,
             dead_roots,
             by_record: Vec::new(),
-            more_links: HashMap::new(),
+            more_links: FastMap::default(),
             root_record: None,
             children: None,
             dead,
@@ -463,10 +525,6 @@ impl SearchIndex {
         !self.nodes.records.is_empty()
     }
 
-    pub fn roots(&self) -> &[OsString] {
-        &self.nodes.roots
-    }
-
     pub fn name(&self, id: usize) -> &str {
         nodes_name(&self.nodes, id)
     }
@@ -556,14 +614,41 @@ impl SearchIndex {
 
     /// Writes the full path as text, original or lowercase, into `text`.
     pub fn write_path(&self, id: usize, lowercase: bool, chain: &mut Vec<u32>, text: &mut String) {
+        if lowercase {
+            self.write_paths(id, chain, None, Some(text));
+        } else {
+            self.write_paths(id, chain, Some(text), None);
+        }
+    }
+
+    pub(crate) fn write_paths(
+        &self,
+        id: usize,
+        chain: &mut Vec<u32>,
+        original: Option<&mut String>,
+        lowered: Option<&mut String>,
+    ) {
         let root = self.chain(id, chain) as usize;
+        if let Some(text) = original {
+            self.format_chain(chain, &self.root_text[root], false, text);
+        }
+        if let Some(text) = lowered {
+            self.format_chain(chain, &self.root_lower[root], true, text);
+        }
+    }
+
+    fn format_chain(&self, chain: &[u32], root: &str, lowercase: bool, text: &mut String) {
         text.clear();
-        text.push_str(if lowercase { &self.root_lower[root] } else { &self.root_text[root] });
-        for &node in chain.iter() {
+        text.push_str(root);
+        for &node in chain {
             if !text.is_empty() && !text.ends_with(['\\', '/']) {
                 text.push(std::path::MAIN_SEPARATOR);
             }
-            text.push_str(if lowercase { self.name_lower(node as usize) } else { self.name(node as usize) });
+            text.push_str(if lowercase {
+                self.name_lower(node as usize)
+            } else {
+                self.name(node as usize)
+            });
         }
     }
 
@@ -598,30 +683,76 @@ impl SearchIndex {
     }
 
     fn compute_ranks(&self) -> Vec<u32> {
-        let ids: Vec<u32> = self.ids().into_iter().map(|id| id as u32).collect();
-        let mut sorted = ids;
-        let parent_of = |id: u32| self.nodes.parent[id as usize];
-        sorted.par_sort_unstable_by_key(|&id| (parent_of(id), id));
-        sorted.par_chunk_by_mut(|&a, &b| parent_of(a) == parent_of(b)).for_each(|group| {
+        let ids = self.ids();
+        let num_roots = self.nodes.roots.len();
+        let mut dir_bucket = vec![NONE; self.len()];
+        let mut num_dirs = 0u32;
+        for &id in &ids {
+            if self.is_dir(id) {
+                dir_bucket[id] = num_dirs;
+                num_dirs += 1;
+            }
+        }
+        let num_buckets = num_dirs as usize + num_roots;
+        let mut counts = vec![0u32; num_buckets];
+        let mut buckets = Vec::with_capacity(ids.len());
+        for &id in &ids {
+            let bucket = match Parent::decode(self.nodes.parent[id]) {
+                Parent::Root(root) => num_dirs + root,
+                Parent::Node(parent) => dir_bucket[parent as usize],
+            };
+            buckets.push(bucket);
+            if bucket != NONE {
+                counts[bucket as usize] += 1;
+            }
+        }
+        let mut offsets = Vec::with_capacity(num_buckets + 1);
+        let mut total = 0u32;
+        offsets.push(0);
+        for &c in &counts {
+            total += c;
+            offsets.push(total);
+        }
+        let mut write_pos = offsets[..num_buckets].to_vec();
+        let mut sorted = vec![0u32; total as usize];
+        for (&id, &bucket) in ids.iter().zip(&buckets) {
+            if bucket == NONE {
+                continue;
+            }
+            let pos = &mut write_pos[bucket as usize];
+            sorted[*pos as usize] = id as u32;
+            *pos += 1;
+        }
+        drop((write_pos, buckets));
+
+        let mut bucket_slices: Vec<&mut [u32]> = Vec::with_capacity(num_buckets);
+        let mut rest = sorted.as_mut_slice();
+        for &c in &counts {
+            let (head, tail) = rest.split_at_mut(c as usize);
+            if head.len() > 1 {
+                bucket_slices.push(head);
+            }
+            rest = tail;
+        }
+        bucket_slices.into_par_iter().for_each(|group| {
             group.sort_unstable_by(|&a, &b| {
                 let name = |id: u32| self.name_os(id as usize).as_encoded_bytes();
                 name(a).cmp(name(b)).then_with(|| a.cmp(&b))
-            })
+            });
         });
-        let parents = &self.nodes.parent;
-        let range = |parent: u32| {
-            let start = sorted.partition_point(|&id| parents[id as usize] < parent);
-            let end = sorted.partition_point(|&id| parents[id as usize] <= parent);
-            (start, end)
-        };
-        let mut roots: Vec<u32> = (0..self.nodes.roots.len() as u32).collect();
+
+        let bucket_range = |bucket: usize| (offsets[bucket] as usize, offsets[bucket + 1] as usize);
+        let mut roots: Vec<u32> = (0..num_roots as u32).collect();
         roots.sort_by(|&a, &b| {
-            compare_paths(Path::new(&self.nodes.roots[a as usize]), Path::new(&self.nodes.roots[b as usize]))
+            compare_paths(
+                Path::new(&self.nodes.roots[a as usize]),
+                Path::new(&self.nodes.roots[b as usize]),
+            )
         });
         let mut ranks = vec![u32::MAX; self.len()];
         let mut next_rank = 0;
         for root in roots {
-            let mut stack = vec![range(ROOT | root)];
+            let mut stack = vec![bucket_range(num_dirs as usize + root as usize)];
             while let Some((next, end)) = stack.last_mut() {
                 if next == end {
                     stack.pop();
@@ -631,8 +762,9 @@ impl SearchIndex {
                 *next += 1;
                 ranks[id as usize] = next_rank;
                 next_rank += 1;
-                if self.is_dir(id as usize) {
-                    stack.push(range(id));
+                let bucket = dir_bucket[id as usize];
+                if bucket != NONE {
+                    stack.push(bucket_range(bucket as usize));
                 }
             }
         }
@@ -657,31 +789,63 @@ impl SearchIndex {
 
     // ----- Changes -----
 
-    fn children_map(&mut self) -> &mut HashMap<(u32, u64), u32> {
+    fn ensure_children(&mut self) -> &FastMap<(u32, u64), u32> {
         if self.children.is_none() {
-            let map = (0..self.len())
-                .filter(|&id| self.is_live(id))
-                .map(|id| ((self.nodes.parent[id], name_hash(self.name_os(id))), id as u32))
-                .collect();
+            let mut map = HashMap::with_capacity_and_hasher(self.live_len(), FastBuildHasher::default());
+            for id in 0..self.len() {
+                if self.is_live(id) {
+                    map.insert((self.nodes.parent[id], name_hash(self.name_os(id))), id as u32);
+                }
+            }
             self.children = Some(map);
         }
-        self.children.as_mut().expect("built above")
+        self.children.as_ref().expect("built above")
     }
 
     /// The child of `parent` named `name`.
     pub fn child(&mut self, parent: Parent, name: &OsStr) -> Option<usize> {
+        self.ensure_children();
+        self.child_in(self.children.as_ref().expect("built above"), parent, name)
+    }
+
+    #[inline]
+    fn child_in(&self, children: &FastMap<(u32, u64), u32>, parent: Parent, name: &OsStr) -> Option<usize> {
         let key = (parent.encode(), name_hash(name));
-        let id = *self.children_map().get(&key)? as usize;
+        let id = *children.get(&key)? as usize;
         (self.is_live(id) && self.name_os(id) == name).then_some(id)
     }
 
     /// The node at `path`, if it is in the index.
     pub fn find(&mut self, path: &Path) -> Option<usize> {
+        self.ensure_children();
+        let children = self.children.as_ref().expect("built above");
+        if self.nodes.roots.len() == 1 && !self.dead_roots[0] {
+            let path_bytes = path.as_os_str().as_encoded_bytes();
+            let root_bytes = self.nodes.roots[0].as_encoded_bytes();
+            if let Some(rest) = strip_raw_prefix(path_bytes, root_bytes) {
+                if !rest.contains(&b'.') {
+                    let mut current = Parent::Root(0);
+                    let mut found = None;
+                    for part in rest.split(|&b| b == b'\\' || b == b'/') {
+                        if part.is_empty() {
+                            continue;
+                        }
+                        // SAFETY: `rest` is a valid WTF-8 slice from `OsStr` split on ASCII
+                        // separator bytes `< 0x80`, so each sub-slice is valid WTF-8.
+                        let name = unsafe { OsStr::from_encoded_bytes_unchecked(part) };
+                        let id = self.child_in(children, current, name)?;
+                        found = Some(id);
+                        current = Parent::Node(id as u32);
+                    }
+                    return found;
+                }
+            }
+        }
         let (parent, rest) = self.locate_root(path)?;
         let mut current = parent;
         let mut found = None;
         for component in rest.components() {
-            let id = self.child(current, component.as_os_str())?;
+            let id = self.child_in(children, current, component.as_os_str())?;
             found = Some(id);
             current = Parent::Node(id as u32);
         }
@@ -690,6 +854,15 @@ impl SearchIndex {
 
     /// The deepest live root that contains `path`, and the rest of the path.
     fn locate_root<'p>(&self, path: &'p Path) -> Option<(Parent, &'p Path)> {
+        if self.nodes.roots.len() == 1 {
+            if self.dead_roots[0] {
+                return None;
+            }
+            return path
+                .strip_prefix(&self.nodes.roots[0])
+                .ok()
+                .map(|rest| (Parent::Root(0), rest));
+        }
         let mut best: Option<(usize, &Path)> = None;
         for (root, root_path) in self.nodes.roots.iter().enumerate() {
             if self.dead_roots[root] {
@@ -748,8 +921,7 @@ impl SearchIndex {
 
     fn push_lower(&mut self, id: usize) {
         let start = self.lower.len();
-        let name = nodes_name(&self.nodes, id).to_owned();
-        push_lowercase(&mut self.lower, &name);
+        push_lowercase(&mut self.lower, nodes_name(&self.nodes, id));
         let length = truncate(&self.lower[start..], u16::MAX as usize).len();
         self.lower.truncate(start + length);
         if id == self.lower_at.len() {
@@ -1105,13 +1277,34 @@ impl Nodes {
         let name_bytes = reader.u32()? as usize;
         nodes.names = String::from_utf8(reader.take(name_bytes)?.to_vec()).context("damaged index")?;
         let u32s = |reader: &mut Reader| -> anyhow::Result<Vec<u32>> {
-            Ok(reader.take(count * 4)?.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
+            Ok(reader
+                .take(count * 4)?
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes)
+                .collect())
         };
         let u64s = |reader: &mut Reader| -> anyhow::Result<Vec<u64>> {
-            Ok(reader.take(count * 8)?.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect())
+            Ok(reader
+                .take(count * 8)?
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .copied()
+                .map(u64::from_le_bytes)
+                .collect())
         };
         nodes.parent = u32s(&mut reader)?;
-        nodes.name_len = reader.take(count * 2)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        nodes.name_len = reader
+            .take(count * 2)?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
         nodes.size = u64s(&mut reader)?;
         nodes.modified = u64s(&mut reader)?;
         nodes.created = u64s(&mut reader)?;
@@ -1208,8 +1401,14 @@ fn from_native_bytes(bytes: &[u8]) -> anyhow::Result<OsString> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStringExt;
-        anyhow::ensure!(bytes.len() % 2 == 0, "damaged index");
-        let wide: Vec<u16> = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        anyhow::ensure!(bytes.len().is_multiple_of(2), "damaged index");
+        let wide: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
         Ok(OsString::from_wide(&wide))
     }
     #[cfg(not(windows))]
@@ -1226,7 +1425,13 @@ fn nodes_name(nodes: &Nodes, id: usize) -> &str {
 
 fn push_lowercase(text: &mut String, name: &str) {
     if name.is_ascii() {
-        text.extend(name.bytes().map(|byte| char::from(byte.to_ascii_lowercase())));
+        text.reserve(name.len());
+        // SAFETY: every byte in `name` is <= 0x7F and `to_ascii_lowercase()`
+        // keeps bytes <= 0x7F, so the appended bytes are valid ASCII/UTF-8.
+        unsafe {
+            let vec = text.as_mut_vec();
+            vec.extend(name.bytes().map(|byte| byte.to_ascii_lowercase()));
+        }
     } else {
         for ch in name.chars() {
             text.extend(ch.to_lowercase());
@@ -1242,17 +1447,21 @@ fn push_component(path: &mut OsString, name: &OsStr) {
     path.push(name);
 }
 
-fn name_hash(name: &OsStr) -> u64 {
-    name.as_encoded_bytes()
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3))
+fn strip_raw_prefix<'a>(path: &'a [u8], root: &[u8]) -> Option<&'a [u8]> {
+    let rest = path.strip_prefix(root)?;
+    if rest.is_empty() || matches!(root.last(), Some(b'\\' | b'/')) {
+        Some(rest)
+    } else if matches!(rest.first(), Some(b'\\' | b'/')) {
+        Some(&rest[1..])
+    } else {
+        None
+    }
 }
 
-impl Nodes {
-    /// Root paths, by number.
-    pub fn roots(&self) -> &[OsString] {
-        &self.roots
-    }
+fn name_hash(name: &OsStr) -> u64 {
+    let mut hasher = FastHasher::default();
+    hasher.write(name.as_encoded_bytes());
+    hasher.finish()
 }
 
 #[cfg(test)]

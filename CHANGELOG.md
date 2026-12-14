@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.0
+
+### Русский
+
+- Ускорен поиск по маскам и путям: для простых ASCII-масок (`*.ext`, `prefix*`, `prefix*suffix`, `*sub*`) используется быстрый путь без регулярных выражений, а при поиске по пути (`Match Path`) строится только нужный регистр пути за один проход предков.
+- Ускорена сортировка результатов: ключ сортировки сжат с 32 до 16 байт, для сортировки по имени добавлена многопроходная обработка общих 8-байтных префиксов.
+- Оптимизировано построение индекса и обход каталогов: при сканировании папки в индекс дерево строится напрямую без промежуточных `PathBuf` для каждого файла, группировка по родителям переведена на линейный проход, добавлен быстрый внутренний хэшер для таблиц поиска.
+- Ускорено чтение и запись списков `.efu`/`.csv`, слияние записей журнала USN, разбор дат ISO 8601 и потоковый экспорт результатов в GUI без промежуточной сборки большой строки в памяти.
+- Исправлена проверка некорректных дат и смещений ISO 8601, очистка отслеживаемых удалённых файлов в GUI при ошибке чтения, удалён мёртвый код и устранены предупреждения `clippy`.
+
+### English
+
+- Faster wildcard and path matching: simple ASCII globs (`*.ext`, `prefix*`, `prefix*suffix`, `*sub*`) take a fast path without invoking the regex engine, and `-match-path` builds only the required path case in a single ancestor chain traversal.
+- Faster result sorting: sort keys were shrunk from 32 to 16 bytes, and sorting by name uses multi-pass 8-byte prefix sorting on tied runs.
+- Faster index construction and directory scanning: `scan_index` builds `Nodes` directly without per-file `PathBuf` allocations, parent grouping uses linear-time bucket counting, and internal lookup maps use a fast non-cryptographic hasher.
+- Faster `.efu`/`.csv` reading and writing, USN record collapsing, ISO 8601 parsing, and streaming GUI result export via `BufWriter` without allocating a giant string.
+- Fixed validation of malformed ISO 8601 times and timezone offsets, cleanup of `deleted_files` in the GUI on read errors, removed dead code, and resolved all `clippy` warnings.
+
 ## 0.2.8
 
 ### Русский

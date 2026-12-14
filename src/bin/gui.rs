@@ -45,10 +45,8 @@ fn main() -> eframe::Result<()> {
     // Elevation allows the scanner to read more protected folders.
     let arguments: Vec<String> = std::env::args().collect();
     let no_elevate = arguments.iter().any(|argument| argument == "--no-elevate");
-    if !no_elevate && !is_elevated() {
-        if relaunch_as_admin(&arguments[1..]) {
-            return Ok(());
-        }
+    if !no_elevate && !is_elevated() && relaunch_as_admin(&arguments[1..]) {
+        return Ok(());
     }
 
     let title = if is_elevated() {
@@ -401,7 +399,7 @@ impl App {
         }
         // The watcher may have captured an update before a file was recycled.
         changes.retain(|path, entry| {
-            if !self.deleted_files.contains(path) {
+            if !self.deleted_files.remove(path) {
                 return true;
             }
             if entry.is_some() {
@@ -410,7 +408,6 @@ impl App {
                 };
                 *entry = Some(current);
             }
-            self.deleted_files.remove(path);
             true
         });
         if !journal_changes.is_empty() {
@@ -747,12 +744,16 @@ impl App {
                     .save_file()
                 {
                     if let Some(index) = &self.index {
-                        let mut text = String::new();
-                        for hit in &self.hits {
-                            text.push_str(&index.path(*hit).display().to_string());
-                            text.push('\n');
-                        }
-                        if let Err(error) = std::fs::write(&file, text) {
+                        let write_export = || -> std::io::Result<()> {
+                            use std::io::{BufWriter, Write};
+                            let out = std::fs::File::create(&file)?;
+                            let mut writer = BufWriter::new(out);
+                            for hit in &self.hits {
+                                writeln!(writer, "{}", index.path(*hit).display())?;
+                            }
+                            writer.flush()
+                        };
+                        if let Err(error) = write_export() {
                             self.status_error =
                                 Some(format!("Could not export to {}: {error}", file.display()));
                         }
@@ -1279,7 +1280,7 @@ fn draw_table(
                     );
                     let response = ui.interact(
                         content_rect,
-                        ui.make_persistent_id(("file", &entry.path)),
+                        ui.make_persistent_id(("file", hits[row])),
                         Sense::click(),
                     );
                     let is_selected = selected == Some(row);
@@ -1533,14 +1534,24 @@ fn paint_icon(ui: &egui::Ui, rect: Rect, is_dir: bool, opacity: u8) {
     }
 }
 
-fn format_count(count: u64) -> String {
-    let digits = count.to_string();
-    let mut result = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, ch) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+fn format_count(mut count: u64) -> String {
+    let mut digits = [0u8; 20];
+    let mut pos = digits.len();
+    loop {
+        pos -= 1;
+        digits[pos] = b'0' + (count % 10) as u8;
+        count /= 10;
+        if count == 0 {
+            break;
+        }
+    }
+    let slice = &digits[pos..];
+    let mut result = String::with_capacity(slice.len() + slice.len() / 3);
+    for (index, &byte) in slice.iter().enumerate() {
+        if index > 0 && (slice.len() - index).is_multiple_of(3) {
             result.push(' ');
         }
-        result.push(ch);
+        result.push(char::from(byte));
     }
     result
 }
@@ -2201,7 +2212,9 @@ mod shell_icons {
 
     #[derive(Default)]
     pub struct IconCache {
-        textures: HashMap<(String, bool), Option<egui::TextureHandle>>,
+        dir: [Option<Option<egui::TextureHandle>>; 2],
+        small: HashMap<String, Option<egui::TextureHandle>>,
+        large: HashMap<String, Option<egui::TextureHandle>>,
     }
 
     impl IconCache {
@@ -2210,39 +2223,61 @@ mod shell_icons {
             ctx: &egui::Context,
             entry: &Entry,
         ) -> Option<egui::TextureId> {
-            let key = if entry.is_dir {
-                "dir".to_owned()
-            } else {
-                let extension = entry
-                    .path
-                    .extension()
-                    .map(|extension| extension.to_string_lossy().to_lowercase())
-                    .unwrap_or_else(|| "noext".to_owned());
-                format!("ext:{extension}")
+            let use_small_icon = super::ROW_ICON_SIZE * ctx.pixels_per_point() <= 16.0;
+            if entry.is_dir {
+                let slot = &mut self.dir[usize::from(use_small_icon)];
+                let handle = slot.get_or_insert_with(|| {
+                    let image = load_icon("", true, use_small_icon)?;
+                    Some(ctx.load_texture("dir", image, egui::TextureOptions::LINEAR))
+                });
+                return handle.as_ref().map(egui::TextureHandle::id);
+            }
+
+            let mut stack_buf = [0u8; 32];
+            let heap_ext: String;
+            let ext: &str = match entry.path.extension().and_then(|e| e.to_str()) {
+                Some(raw) if raw.is_ascii() && raw.len() <= stack_buf.len() => {
+                    for (dst, &src) in stack_buf.iter_mut().zip(raw.as_bytes()) {
+                        *dst = src.to_ascii_lowercase();
+                    }
+                    std::str::from_utf8(&stack_buf[..raw.len()]).expect("ASCII")
+                }
+                Some(raw) => {
+                    heap_ext = raw.to_lowercase();
+                    &heap_ext
+                }
+                None => match entry.path.extension() {
+                    Some(raw) => {
+                        heap_ext = raw.to_string_lossy().to_lowercase();
+                        &heap_ext
+                    }
+                    None => "noext",
+                },
             };
 
-            let use_small_icon = super::ROW_ICON_SIZE * ctx.pixels_per_point() <= 16.0;
-            self.textures
-                .entry((key.clone(), use_small_icon))
-                .or_insert_with(|| {
-                    let image = load_icon(&key, entry.is_dir, use_small_icon)?;
-                    Some(ctx.load_texture(&key, image, egui::TextureOptions::LINEAR))
-                })
-                .as_ref()
-                .map(egui::TextureHandle::id)
+            let map = if use_small_icon {
+                &mut self.small
+            } else {
+                &mut self.large
+            };
+            if let Some(cached) = map.get(ext) {
+                return cached.as_ref().map(egui::TextureHandle::id);
+            }
+            let image = load_icon(ext, false, use_small_icon);
+            let handle = image.map(|img| ctx.load_texture(ext, img, egui::TextureOptions::LINEAR));
+            let id = handle.as_ref().map(egui::TextureHandle::id);
+            map.insert(ext.to_owned(), handle);
+            id
         }
     }
 
-    fn load_icon(key: &str, is_dir: bool, use_small_icon: bool) -> Option<egui::ColorImage> {
+    fn load_icon(extension: &str, is_dir: bool, use_small_icon: bool) -> Option<egui::ColorImage> {
         let fake_name = if is_dir {
             "folder".to_owned()
+        } else if !extension.is_empty() && extension != "noext" {
+            format!("file.{extension}")
         } else {
-            match key.strip_prefix("ext:") {
-                Some(extension) if !extension.is_empty() && extension != "noext" => {
-                    format!("file.{extension}")
-                }
-                _ => "file".to_owned(),
-            }
+            "file".to_owned()
         };
         let wide: Vec<u16> = fake_name
             .encode_utf16()
@@ -2334,7 +2369,12 @@ mod shell_icons {
         // for older icons whose mask is applied without writing an alpha byte.
         let mut rgba = render(0)?;
         let on_white = render(255)?;
-        for (pixel, white) in rgba.chunks_exact_mut(4).zip(on_white.chunks_exact(4)) {
+        for (pixel, white) in rgba
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(on_white.as_chunks::<4>().0.iter())
+        {
             let transparency = white[0]
                 .saturating_sub(pixel[0])
                 .min(white[1].saturating_sub(pixel[1]))
@@ -2355,7 +2395,7 @@ mod tests {
         let icon = app_icon();
         assert!(icon.width > 0 && icon.height > 0);
         assert_eq!(icon.rgba.len(), icon.width as usize * icon.height as usize * 4);
-        assert!(icon.rgba.chunks_exact(4).any(|pixel| pixel[3] > 0));
+        assert!(icon.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0));
     }
 
     #[test]

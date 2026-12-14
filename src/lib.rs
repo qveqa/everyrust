@@ -12,6 +12,7 @@
 
 pub mod cache;
 pub mod efu;
+mod hash;
 pub mod index;
 pub mod mft;
 pub mod model;

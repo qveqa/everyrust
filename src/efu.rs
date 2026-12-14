@@ -6,12 +6,15 @@
 //! decimal or `0x`-prefixed hexadecimal.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs::File;
+use std::hash::Hasher;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
+use crate::hash::{FastBuildHasher, FastHasher, FastMap};
 use crate::model::Entry;
 use crate::timeutil;
 
@@ -63,20 +66,35 @@ pub fn write_file_list(path: &Path, entries: &[Entry]) -> Result<()> {
         .from_writer(BufWriter::new(file));
 
     writer.write_record(HEADER).context("cannot write EFU header")?;
+    let mut record = csv::ByteRecord::new();
+    let mut path_buf = String::with_capacity(260);
+    let mut num_buf = [0u8; 20];
     for entry in entries {
-        let filename = if entry.is_dir {
-            dir_with_separator(&entry.path)
-        } else {
-            entry.path.display().to_string()
+        record.clear();
+        let filename_bytes = match entry.path.to_str() {
+            Some(text) if !entry.is_dir || text.ends_with(['\\', '/']) => text.as_bytes(),
+            Some(text) => {
+                path_buf.clear();
+                path_buf.push_str(text);
+                path_buf.push('\\');
+                path_buf.as_bytes()
+            }
+            None => {
+                path_buf.clear();
+                let _ = write!(path_buf, "{}", entry.path.display());
+                if entry.is_dir && !path_buf.ends_with(['\\', '/']) {
+                    path_buf.push('\\');
+                }
+                path_buf.as_bytes()
+            }
         };
+        record.push_field(filename_bytes);
+        record.push_field(format_opt_u64(entry.size, &mut num_buf));
+        record.push_field(format_opt_u64(entry.modified, &mut num_buf));
+        record.push_field(format_opt_u64(entry.created, &mut num_buf));
+        record.push_field(format_opt_u64(entry.attributes.map(u64::from), &mut num_buf));
         writer
-            .write_record([
-                filename,
-                number(entry.size),
-                number(entry.modified),
-                number(entry.created),
-                entry.attributes.map(|a| a.to_string()).unwrap_or_default(),
-            ])
+            .write_byte_record(&record)
             .context("cannot write EFU record")?;
     }
     writer.flush().context("cannot flush EFU writer")?;
@@ -86,7 +104,7 @@ pub fn write_file_list(path: &Path, entries: &[Entry]) -> Result<()> {
 fn read_plain_text(path: &Path, base: &Path) -> Result<Vec<Entry>> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read file list {}", path.display()))?;
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(text.len() / 48);
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -126,31 +144,59 @@ fn parse_csv(text: &str, base: &Path) -> Result<Vec<Entry>> {
     let attributes_idx = column("Attributes");
 
     // A later entry replaces an earlier entry for the same path.
-    let mut by_path: HashMap<String, Entry> = HashMap::new();
-    let mut record = csv::StringRecord::new();
-    while reader.read_record(&mut record).context("invalid CSV record")? {
-        let raw = record.get(filename_idx).unwrap_or("").trim();
-        if raw.is_empty() {
+    let estimated = text.len() / 64;
+    let mut entries: Vec<Entry> = Vec::with_capacity(estimated);
+    let mut by_hash: FastMap<u64, usize> =
+        HashMap::with_capacity_and_hasher(estimated, FastBuildHasher::default());
+    let mut collisions: HashMap<String, usize> = HashMap::new();
+    let mut record = csv::ByteRecord::new();
+    while reader.read_byte_record(&mut record).context("invalid CSV record")? {
+        let Some(raw) = cell(&record, Some(filename_idx)) else {
             continue;
-        }
+        };
         let (path, trailing_dir) = resolve(base, raw);
         let attributes = cell(&record, attributes_idx).and_then(parse_attributes);
         let is_dir = trailing_dir || attributes.map(|a| a & 0x10 != 0).unwrap_or(false);
         let entry = Entry {
             path,
             is_dir,
-            size: cell(&record, size_idx).and_then(|s| s.trim().parse().ok()),
+            size: cell(&record, size_idx).and_then(|s| s.parse().ok()),
             modified: cell(&record, modified_idx).and_then(parse_datetime),
             created: cell(&record, created_idx).and_then(parse_datetime),
             attributes,
         };
-        by_path.insert(dedup_key(&entry.path), entry);
+        let hash = dedup_hash(&entry.path);
+        match by_hash.entry(hash) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(entries.len());
+                entries.push(entry);
+            }
+            std::collections::hash_map::Entry::Occupied(slot) => {
+                let existing = *slot.get();
+                if paths_eq_ignore_case(&entries[existing].path, &entry.path) {
+                    entries[existing] = entry;
+                } else {
+                    let key = dedup_key(&entry.path);
+                    match collisions.entry(key) {
+                        std::collections::hash_map::Entry::Vacant(cslot) => {
+                            cslot.insert(entries.len());
+                            entries.push(entry);
+                        }
+                        std::collections::hash_map::Entry::Occupied(cslot) => {
+                            entries[*cslot.get()] = entry;
+                        }
+                    }
+                }
+            }
+        }
     }
-    Ok(by_path.into_values().collect())
+    Ok(entries)
 }
 
-fn cell<'a>(record: &'a csv::StringRecord, idx: Option<usize>) -> Option<&'a str> {
-    idx.and_then(|i| record.get(i)).map(str::trim).filter(|s| !s.is_empty())
+fn cell(record: &csv::ByteRecord, idx: Option<usize>) -> Option<&str> {
+    let bytes = record.get(idx?)?;
+    let text = std::str::from_utf8(bytes).ok()?.trim();
+    (!text.is_empty()).then_some(text)
 }
 
 fn parse_datetime(text: &str) -> Option<u64> {
@@ -199,21 +245,47 @@ fn strip_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
 }
 
+fn dedup_hash(path: &Path) -> u64 {
+    let mut hasher = FastHasher::default();
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_ascii() {
+        for &byte in bytes {
+            hasher.write_u8(byte.to_ascii_lowercase());
+        }
+    } else {
+        hasher.write(dedup_key(path).as_bytes());
+    }
+    hasher.finish()
+}
+
+fn paths_eq_ignore_case(left: &Path, right: &Path) -> bool {
+    let left_bytes = left.as_os_str().as_encoded_bytes();
+    let right_bytes = right.as_os_str().as_encoded_bytes();
+    if left_bytes.is_ascii() && right_bytes.is_ascii() {
+        left_bytes.eq_ignore_ascii_case(right_bytes)
+    } else {
+        dedup_key(left) == dedup_key(right)
+    }
+}
+
 fn dedup_key(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
 }
 
-fn dir_with_separator(path: &Path) -> String {
-    let text = path.display().to_string();
-    if text.ends_with('\\') || text.ends_with('/') {
-        text
-    } else {
-        format!("{text}\\")
+fn format_opt_u64(value: Option<u64>, buf: &mut [u8; 20]) -> &[u8] {
+    let Some(mut n) = value else {
+        return b"";
+    };
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
     }
-}
-
-fn number(value: Option<u64>) -> String {
-    value.map(|v| v.to_string()).unwrap_or_default()
+    &buf[pos..]
 }
 
 #[cfg(test)]

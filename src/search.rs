@@ -47,12 +47,29 @@ pub struct SearchOptions {
 pub struct Query {
     options: SearchOptions,
     alternatives: Vec<Vec<Term>>,
+    needs_original: bool,
+    needs_lowered: bool,
+}
+
+#[derive(Clone)]
+enum GlobKind {
+    Suffix(Vec<u8>),
+    Prefix(Vec<u8>),
+    PrefixSuffix(Vec<u8>, Vec<u8>),
+    Contains(Box<Finder<'static>>),
+}
+
+#[derive(Clone)]
+struct GlobPattern {
+    kind: GlobKind,
+    fallback: Regex,
 }
 
 #[derive(Clone)]
 enum Term {
-    Literal(Finder<'static>),
+    Literal(Box<Finder<'static>>),
     AnyLine,
+    Glob(Box<GlobPattern>),
     /// Wildcard, regular expression, or whole-word pattern.
     Regex(Regex),
 }
@@ -68,6 +85,8 @@ impl Query {
             return Ok(Self {
                 options,
                 alternatives: vec![vec![Term::Regex(build_regex(text, options.case_sensitive)?)]],
+                needs_original: true,
+                needs_lowered: false,
             });
         }
 
@@ -84,9 +103,12 @@ impl Query {
         if alternatives.is_empty() {
             bail!("empty search query");
         }
+        let (needs_original, needs_lowered) = required_forms(&alternatives, options.case_sensitive);
         Ok(Self {
             options,
             alternatives,
+            needs_original,
+            needs_lowered,
         })
     }
 
@@ -103,12 +125,32 @@ impl Query {
         }
         BUFFERS.with(|buffers| {
             let (chain, original, lowered) = &mut *buffers.borrow_mut();
-            index.write_path(entry_index, false, chain, original);
-            index.write_path(entry_index, true, chain, lowered);
-            self.matches_text(original, lowered)
+            self.matches_path(index, entry_index, chain, original, lowered)
         })
     }
 
+    #[inline]
+    fn matches_path(
+        &self,
+        index: &SearchIndex,
+        entry_index: usize,
+        chain: &mut Vec<u32>,
+        original: &mut String,
+        lowered: &mut String,
+    ) -> bool {
+        index.write_paths(
+            entry_index,
+            chain,
+            self.needs_original.then_some(original),
+            self.needs_lowered.then_some(lowered),
+        );
+        self.matches_text(
+            if self.needs_original { original } else { "" },
+            if self.needs_lowered { lowered } else { "" },
+        )
+    }
+
+    #[inline]
     fn matches_text(&self, original: &str, lowered: &str) -> bool {
         self.alternatives.iter().any(|terms| {
             terms
@@ -118,14 +160,87 @@ impl Query {
     }
 }
 
+fn required_forms(alternatives: &[Vec<Term>], case_sensitive: bool) -> (bool, bool) {
+    let mut needs_original = false;
+    let mut needs_lowered = false;
+    let mut has_any_line = false;
+    for term in alternatives.iter().flatten() {
+        match term {
+            Term::Literal(_) => {
+                if case_sensitive {
+                    needs_original = true;
+                } else {
+                    needs_lowered = true;
+                }
+            }
+            Term::Glob(glob) => {
+                needs_original = true;
+                if matches!(glob.kind, GlobKind::Contains(_)) && !case_sensitive {
+                    needs_lowered = true;
+                }
+            }
+            Term::Regex(_) => needs_original = true,
+            Term::AnyLine => has_any_line = true,
+        }
+    }
+    if has_any_line && !needs_lowered {
+        needs_original = true;
+    }
+    (needs_original, needs_lowered)
+}
+
+impl GlobPattern {
+    #[inline]
+    fn matches(&self, original: &str, lowered: &str, case_sensitive: bool) -> bool {
+        if !original.is_ascii() {
+            return self.fallback.is_match(original);
+        }
+        let bytes = original.as_bytes();
+        let matched = match &self.kind {
+            GlobKind::Suffix(suffix) => {
+                bytes.len() >= suffix.len()
+                    && ascii_bytes_match(&bytes[bytes.len() - suffix.len()..], suffix, case_sensitive)
+            }
+            GlobKind::Prefix(prefix) => {
+                bytes.len() >= prefix.len()
+                    && ascii_bytes_match(&bytes[..prefix.len()], prefix, case_sensitive)
+            }
+            GlobKind::PrefixSuffix(prefix, suffix) => {
+                bytes.len() >= prefix.len() + suffix.len()
+                    && ascii_bytes_match(&bytes[..prefix.len()], prefix, case_sensitive)
+                    && ascii_bytes_match(&bytes[bytes.len() - suffix.len()..], suffix, case_sensitive)
+            }
+            GlobKind::Contains(finder) => {
+                let hay = if case_sensitive { original } else { lowered };
+                finder.find(hay.as_bytes()).is_some()
+            }
+        };
+        matched && memchr::memchr(b'\n', bytes).is_none()
+    }
+}
+
+#[inline]
+fn ascii_bytes_match(hay: &[u8], needle: &[u8], case_sensitive: bool) -> bool {
+    if case_sensitive {
+        hay == needle
+    } else {
+        hay.eq_ignore_ascii_case(needle)
+    }
+}
+
 impl Term {
+    #[inline]
     fn matches(&self, original: &str, lowered: &str, case_sensitive: bool) -> bool {
         match self {
             Term::Literal(finder) => {
                 let text = if case_sensitive { original } else { lowered };
                 finder.find(text.as_bytes()).is_some()
             }
-            Term::AnyLine => memchr::memchr(b'\n', original.as_bytes()).is_none(),
+            Term::AnyLine => {
+                let text = if !original.is_empty() { original } else { lowered };
+                memchr::memchr(b'\n', text.as_bytes()).is_none()
+            }
+            Term::Glob(glob) => glob.matches(original, lowered, case_sensitive),
             Term::Regex(regex) => regex.is_match(original),
         }
     }
@@ -162,6 +277,7 @@ pub fn search_indices(
     }
     let mut hits = filter_indices(index, query, (0..index.len()).into_par_iter());
     if let Some(limit) = limit.filter(|&limit| limit < hits.len()) {
+        let _ = index.path_ranks();
         let compare = |a: &usize, b: &usize| {
             compare_entries(index, *a, *b, sort, descending).then_with(|| a.cmp(b))
         };
@@ -188,9 +304,20 @@ fn filter_indices(
         .alternatives
         .iter()
         .flatten()
-        .any(|term| matches!(term, Term::Regex(_)));
+        .any(|term| matches!(term, Term::Regex(_) | Term::Glob(_)));
     let indices = indices.with_min_len(4096);
-    if uses_regex {
+    if query.options.match_path {
+        indices
+            .map_init(
+                || (query.clone(), Vec::new(), String::new(), String::new()),
+                |(query, chain, original, lowered), i| {
+                    (index.is_live(i) && query.matches_path(index, i, chain, original, lowered))
+                        .then_some(i)
+                },
+            )
+            .filter_map(|hit| hit)
+            .collect()
+    } else if uses_regex {
         // Each worker gets its own regex scratch space.
         indices
             .map_init(|| query.clone(), |query, i| query.matches(index, i).then_some(i))
@@ -207,53 +334,197 @@ fn filter_indices(
 /// Each hit gets a numeric sort key first. Most comparisons then use only that
 /// key, which avoids reading the entries and keeps the sort cache-friendly.
 pub fn sort_hits(index: &SearchIndex, hits: &mut [usize], sort: SortKey, descending: bool) {
+    if hits.len() <= 1 {
+        return;
+    }
     let direct = |ordering: Ordering| if descending { ordering.reverse() } else { ordering };
     let ranks = index.path_ranks();
     let path_order = |a: usize, b: usize| match ranks {
         Some(ranks) => ranks[a].cmp(&ranks[b]),
         None => a.cmp(&b),
     };
+    const PAR_THRESHOLD: usize = 4096;
     if sort == SortKey::Path {
-        hits.par_sort_unstable_by(|&a, &b| direct(path_order(a, b)).then_with(|| a.cmp(&b)));
+        let cmp = |&a: &usize, &b: &usize| direct(path_order(a, b)).then_with(|| a.cmp(&b));
+        if hits.len() >= PAR_THRESHOLD {
+            hits.par_sort_unstable_by(cmp);
+        } else {
+            hits.sort_unstable_by(cmp);
+        }
         return;
     }
-    let mut keyed: Vec<(u128, usize)> = hits
-        .par_iter()
-        .map(|&hit| (sort_key(index, hit, sort, descending), hit))
-        .collect();
-    keyed.par_sort_unstable_by(|&(left_key, a), &(right_key, b)| {
-        left_key.cmp(&right_key).then_with(|| {
-            let tie = match sort {
-                SortKey::Name => index.name_lower(a).cmp(index.name_lower(b)),
-                _ => Ordering::Equal,
-            };
-            direct(tie.then_with(|| path_order(a, b))).then_with(|| a.cmp(&b))
-        })
-    });
-    hits.par_iter_mut()
-        .zip(keyed.par_iter())
-        .for_each(|(hit, &(_, sorted))| *hit = sorted);
+    let mut keyed: Vec<SortEntry> = if hits.len() >= PAR_THRESHOLD {
+        hits.par_iter()
+            .map(|&hit| sort_entry(index, hit, sort, descending))
+            .collect()
+    } else {
+        hits.iter()
+            .map(|&hit| sort_entry(index, hit, sort, descending))
+            .collect()
+    };
+    if sort == SortKey::Name && hits.len() >= PAR_THRESHOLD {
+        sort_by_name_msd(index, &mut keyed, ranks, descending, 0);
+        hits.par_iter_mut()
+            .zip(keyed.par_iter())
+            .for_each(|(hit, sorted)| *hit = sorted.id as usize);
+        return;
+    }
+    let cmp = |left: &SortEntry, right: &SortEntry| {
+        left.missing
+            .cmp(&right.missing)
+            .then_with(|| left.key.cmp(&right.key))
+            .then_with(|| {
+                let a = left.id as usize;
+                let b = right.id as usize;
+                let tie = match sort {
+                    SortKey::Name => index.name_lower(a).cmp(index.name_lower(b)),
+                    _ => Ordering::Equal,
+                };
+                direct(tie.then_with(|| path_order(a, b))).then_with(|| a.cmp(&b))
+            })
+    };
+    if hits.len() >= PAR_THRESHOLD {
+        keyed.par_sort_unstable_by(cmp);
+        hits.par_iter_mut()
+            .zip(keyed.par_iter())
+            .for_each(|(hit, sorted)| *hit = sorted.id as usize);
+    } else {
+        keyed.sort_unstable_by(cmp);
+        for (hit, sorted) in hits.iter_mut().zip(&keyed) {
+            *hit = sorted.id as usize;
+        }
+    }
 }
 
+fn sort_by_name_msd(
+    index: &SearchIndex,
+    slice: &mut [SortEntry],
+    ranks: Option<&[u32]>,
+    descending: bool,
+    offset: usize,
+) {
+    if slice.len() <= 1 {
+        return;
+    }
+    if offset > 0 {
+        for entry in slice.iter_mut() {
+            let name = index.name_lower(entry.id as usize).as_bytes();
+            let mut prefix = [0u8; 8];
+            if offset < name.len() {
+                let tail = &name[offset..];
+                let len = tail.len().min(8);
+                prefix[..len].copy_from_slice(&tail[..len]);
+            }
+            let raw = u64::from_be_bytes(prefix);
+            entry.key = if descending { !raw } else { raw };
+        }
+    }
+    if slice.len() >= 4096 {
+        slice.par_sort_unstable_by_key(|entry| entry.key);
+    } else {
+        slice.sort_unstable_by_key(|entry| entry.key);
+    }
+
+    let path_order = |a: usize, b: usize| match ranks {
+        Some(ranks) => ranks[a].cmp(&ranks[b]),
+        None => a.cmp(&b),
+    };
+    let direct = |ordering: Ordering| if descending { ordering.reverse() } else { ordering };
+
+    // Process runs with equal 8-byte keys.
+    let mut sub_slices: Vec<&mut [SortEntry]> = Vec::new();
+    let mut rest = slice;
+    while !rest.is_empty() {
+        let key = rest[0].key;
+        let run_len = rest.iter().position(|e| e.key != key).unwrap_or(rest.len());
+        let (run, tail) = rest.split_at_mut(run_len);
+        rest = tail;
+        if run.len() <= 1 {
+            continue;
+        }
+        let raw_key = if descending { !key } else { key };
+        let last_byte = (raw_key & 0xFF) as u8;
+        if last_byte == 0 && !run.iter().any(|e| index.name_lower(e.id as usize).as_bytes().contains(&0)) {
+            // All names in this run ended cleanly within this 8-byte chunk; only break ties by path.
+            let tie_cmp = |left: &SortEntry, right: &SortEntry| {
+                let (a, b) = (left.id as usize, right.id as usize);
+                direct(path_order(a, b)).then_with(|| a.cmp(&b))
+            };
+            if run.len() >= 4096 {
+                run.par_sort_unstable_by(tie_cmp);
+            } else {
+                run.sort_unstable_by(tie_cmp);
+            }
+        } else if run.len() < 64 || offset >= 64 {
+            run.sort_unstable_by(|left, right| {
+                let (a, b) = (left.id as usize, right.id as usize);
+                let tail_a = index.name_lower(a).as_bytes();
+                let tail_b = index.name_lower(b).as_bytes();
+                let cmp = tail_a.get(offset..).unwrap_or(&[]).cmp(tail_b.get(offset..).unwrap_or(&[]));
+                direct(cmp.then_with(|| path_order(a, b))).then_with(|| a.cmp(&b))
+            });
+        } else {
+            sub_slices.push(run);
+        }
+    }
+    if sub_slices.len() > 1 {
+        sub_slices
+            .into_par_iter()
+            .for_each(|run| sort_by_name_msd(index, run, ranks, descending, offset + 8));
+    } else if let Some(run) = sub_slices.into_iter().next() {
+        sort_by_name_msd(index, run, ranks, descending, offset + 8);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SortEntry {
+    key: u64,
+    id: u32,
+    missing: bool,
+}
+
+const _: () = assert!(std::mem::size_of::<SortEntry>() == 16);
+
 /// A key whose ascending order matches [`compare_entries`] up to its tie-break.
-fn sort_key(index: &SearchIndex, id: usize, sort: SortKey, descending: bool) -> u128 {
-    let direct = |value: u64| u128::from(if descending { !value } else { value });
+#[inline]
+fn sort_entry(index: &SearchIndex, id: usize, sort: SortKey, descending: bool) -> SortEntry {
+    let direct = |value: u64| if descending { !value } else { value };
     match sort {
         // Directories and unknown sizes come last in both directions.
         SortKey::Size => match index.size(id).filter(|_| !index.is_dir(id)) {
-            Some(size) => direct(size),
-            None => 1 << 64,
+            Some(size) => SortEntry {
+                key: direct(size),
+                id: id as u32,
+                missing: false,
+            },
+            None => SortEntry {
+                key: 0,
+                id: id as u32,
+                missing: true,
+            },
         },
-        SortKey::Modified => direct(index.modified(id).unwrap_or(0)),
+        SortKey::Modified => SortEntry {
+            key: direct(index.modified(id).unwrap_or(0)),
+            id: id as u32,
+            missing: false,
+        },
         SortKey::Name => {
             // The first eight bytes, zero-padded, order like the whole name.
             let mut prefix = [0; 8];
             let name = index.name_lower(id).as_bytes();
             let length = name.len().min(8);
             prefix[..length].copy_from_slice(&name[..length]);
-            direct(u64::from_be_bytes(prefix))
+            SortEntry {
+                key: direct(u64::from_be_bytes(prefix)),
+                id: id as u32,
+                missing: false,
+            }
         }
-        SortKey::Path => 0,
+        SortKey::Path => SortEntry {
+            key: 0,
+            id: id as u32,
+            missing: false,
+        },
     }
 }
 
@@ -419,10 +690,11 @@ fn compile_term(raw: &str, options: SearchOptions) -> Result<Term> {
         return Ok(Term::AnyLine);
     }
     if raw.contains('*') || raw.contains('?') {
-        return Ok(Term::Regex(build_regex(
-            &glob_to_regex(raw),
-            options.case_sensitive,
-        )?));
+        let fallback = build_regex(&glob_to_regex(raw), options.case_sensitive)?;
+        if let Some(kind) = compile_ascii_glob(raw, options.case_sensitive) {
+            return Ok(Term::Glob(Box::new(GlobPattern { kind, fallback })));
+        }
+        return Ok(Term::Regex(fallback));
     }
     if options.whole_word {
         let escaped = regex::escape(raw);
@@ -434,16 +706,50 @@ fn compile_term(raw: &str, options: SearchOptions) -> Result<Term> {
     } else {
         std::borrow::Cow::Owned(raw.to_lowercase())
     };
-    Ok(Term::Literal(Finder::new(literal.as_bytes()).into_owned()))
+    Ok(Term::Literal(Box::new(Finder::new(literal.as_bytes()).into_owned())))
+}
+
+fn compile_ascii_glob(raw: &str, case_sensitive: bool) -> Option<GlobKind> {
+    if !raw.is_ascii() || raw.contains('?') {
+        return None;
+    }
+    let stars = raw.bytes().filter(|&b| b == b'*').count();
+    let to_needle = |s: &str| {
+        if case_sensitive {
+            s.as_bytes().to_vec()
+        } else {
+            s.to_ascii_lowercase().into_bytes()
+        }
+    };
+    if stars == 1 {
+        if let Some(suffix) = raw.strip_prefix('*') {
+            return Some(GlobKind::Suffix(to_needle(suffix)));
+        }
+        if let Some(prefix) = raw.strip_suffix('*') {
+            return Some(GlobKind::Prefix(to_needle(prefix)));
+        }
+        let (prefix, suffix) = raw.split_once('*')?;
+        return Some(GlobKind::PrefixSuffix(to_needle(prefix), to_needle(suffix)));
+    }
+    if stars == 2 && raw.starts_with('*') && raw.ends_with('*') {
+        let inner = &raw[1..raw.len() - 1];
+        if !inner.is_empty() && !inner.contains('*') {
+            let needle = to_needle(inner);
+            return Some(GlobKind::Contains(Box::new(Finder::new(&needle).into_owned())));
+        }
+    }
+    None
 }
 
 fn glob_to_regex(glob: &str) -> String {
-    let mut pattern = String::from("^");
+    let mut pattern = String::with_capacity(glob.len() + 2);
+    pattern.push('^');
+    let mut utf8 = [0u8; 4];
     for ch in glob.chars() {
         match ch {
             '*' => pattern.push_str(".*"),
             '?' => pattern.push('.'),
-            ch => pattern.push_str(&regex::escape(&ch.to_string())),
+            ch => pattern.push_str(&regex::escape(ch.encode_utf8(&mut utf8))),
         }
     }
     pattern.push('$');
@@ -668,5 +974,34 @@ mod tests {
     #[test]
     fn star_glob_keeps_single_line_regex_semantics() {
         assert_eq!(run(&["one.txt", "two\nlines.txt"], "*", options()), ["one.txt"]);
+    }
+
+    #[test]
+    fn ascii_glob_variants_and_non_ascii_names_match_regex_semantics() {
+        let paths = [
+            "report_2026.txt",
+            "Report_final.TXT",
+            "отчёт_2026.txt",
+            "bad\nname.txt",
+            "sub_report_end.log",
+        ];
+        assert_eq!(
+            run(&paths, "report*.txt", options()),
+            ["report_2026.txt", "Report_final.TXT"]
+        );
+        assert_eq!(
+            run(&paths, "*report*", options()),
+            ["report_2026.txt", "Report_final.TXT", "sub_report_end.log"]
+        );
+        assert_eq!(
+            run(&paths, "*.txt", options()),
+            ["report_2026.txt", "Report_final.TXT", "отчёт_2026.txt"]
+        );
+        let mut cs = options();
+        cs.case_sensitive = true;
+        assert_eq!(run(&paths, "Report*.TXT", cs), ["Report_final.TXT"]);
+        let mut mp = options();
+        mp.match_path = true;
+        assert_eq!(run(&[r"C:\work\отчёт.dll", r"C:\work\a\b\n.dll"], "*.dll", mp), ["n.dll", "отчёт.dll"]);
     }
 }

@@ -67,6 +67,9 @@ pub fn parse_iso8601(value: &str) -> Option<u64> {
     let hour: i64 = time_it.next()?.parse().ok()?;
     let minute: i64 = time_it.next().unwrap_or("0").parse().ok()?;
     let sec_frac = time_it.next().unwrap_or("0");
+    if time_it.next().is_some() {
+        return None;
+    }
     let (second, frac_ticks) = split_seconds(sec_frac)?;
     if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
         return None;
@@ -95,12 +98,17 @@ fn split_offset(rest: &str) -> Option<(&str, i64)> {
     if let Some(i) = rest.rfind(['+', '-']) {
         let (time, zone) = rest.split_at(i);
         let sign = if zone.starts_with('-') { -1 } else { 1 };
-        let zone = zone[1..].replace(':', "");
-        if zone.len() != 4 || !zone.chars().all(|c| c.is_ascii_digit()) {
+        let zone = &zone.as_bytes()[1..];
+        let (hh, mm) = match zone {
+            [h1, h2, b':', m1, m2] | [h1, h2, m1, m2] => ([*h1, *h2], [*m1, *m2]),
+            _ => return None,
+        };
+        let digit = |b: u8| b.is_ascii_digit().then(|| i64::from(b - b'0'));
+        let hours = digit(hh[0])? * 10 + digit(hh[1])?;
+        let minutes = digit(mm[0])? * 10 + digit(mm[1])?;
+        if hours > 23 || minutes > 59 {
             return None;
         }
-        let hours: i64 = zone[..2].parse().ok()?;
-        let minutes: i64 = zone[2..].parse().ok()?;
         return Some((time, sign * (hours * 3_600 + minutes * 60)));
     }
     Some((rest, 0))
@@ -112,12 +120,16 @@ fn split_seconds(text: &str) -> Option<(i64, u64)> {
         None => Some((text.parse().ok()?, 0)),
         Some((secs, frac)) => {
             let secs: i64 = secs.parse().ok()?;
-            if frac.is_empty() || !frac.chars().all(|c| c.is_ascii_digit()) {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
-            // 7 fractional digits = 100ns ticks; pad or truncate.
-            let padded: String = format!("{:0<7}", frac);
-            let ticks: u64 = padded[..7].parse().ok()?;
+            // 7 fractional digits = 100ns ticks; pad or truncate without allocating.
+            let mut ticks = 0u64;
+            let mut scale = 1_000_000u64;
+            for &byte in frac.as_bytes().iter().take(7) {
+                ticks += u64::from(byte - b'0') * scale;
+                scale /= 10;
+            }
             Some((secs, ticks))
         }
     }
@@ -163,6 +175,16 @@ mod tests {
         assert!(parse_iso8601("").is_none());
         assert!(parse_iso8601("not a date").is_none());
         assert!(parse_iso8601("2026-13-01").is_none());
+        assert!(parse_iso8601("2026-09-23T12:00:00:99").is_none());
+        assert!(parse_iso8601("2026-09-23T12:00:00+99:00").is_none());
+    }
+
+    #[test]
+    fn iso_fractional_and_compact_offset() {
+        let a = parse_iso8601("2026-09-23T21:31:00.123456789Z").unwrap();
+        let b = parse_iso8601("2026-09-24T00:31:00.1234567+0300").unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a % TICKS_PER_SEC, 1_234_567);
     }
 
     #[test]

@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::Path;
 
+use crate::hash::{FastBuildHasher, FastMap};
 use crate::index::{Meta, Parent, SearchIndex};
 
 pub const REASON_FILE_DELETE: u32 = 0x200;
@@ -65,6 +66,7 @@ pub struct Change {
 /// after its leading 8-byte next-USN value.
 pub fn parse_records(bytes: &[u8]) -> Vec<Record> {
     let mut records = Vec::new();
+    let mut wide = Vec::new();
     let mut offset = 0;
     while let Some(length) = le_u32(bytes, offset) {
         let length = length as usize;
@@ -88,7 +90,8 @@ pub fn parse_records(bytes: &[u8]) -> Vec<Record> {
         };
         let (start, length) = (usize::from(name_offset), usize::from(name_length));
         let Some(name) = record.get(start..start + length) else { continue };
-        let wide: Vec<u16> = name.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        wide.clear();
+        wide.extend(name.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes));
         records.push(Record {
             frn,
             parent_frn,
@@ -104,27 +107,38 @@ pub fn parse_records(bytes: &[u8]) -> Vec<Record> {
 /// state is [`State::Gone`] when the last record deletes the file, else
 /// [`State::Unknown`] until the caller reads the metadata.
 pub fn collapse(records: Vec<Record>) -> Vec<Change> {
-    let mut changes: Vec<Change> = Vec::new();
-    let mut positions: HashMap<u64, usize> = HashMap::new();
+    let cap = records.len() / 2;
+    let mut changes: Vec<Change> = Vec::with_capacity(cap);
+    let mut positions: FastMap<u64, usize> =
+        HashMap::with_capacity_and_hasher(cap, FastBuildHasher::default());
     for record in records {
-        let position = *positions.entry(record.frn).or_insert_with(|| {
-            changes.push(Change {
-                frn: record.frn,
-                parent_frn: record.parent_frn,
-                name: record.name.clone(),
-                attributes: record.attributes,
-                state: State::Unknown,
-            });
-            changes.len() - 1
-        });
-        let change = &mut changes[position];
-        // The old name of a rename is not where the file is now.
-        if record.reason & REASON_RENAME_OLD_NAME == 0 {
-            change.parent_frn = record.parent_frn;
-            change.name = record.name;
-            change.attributes = record.attributes;
+        let state = if record.reason & REASON_FILE_DELETE != 0 {
+            State::Gone
+        } else {
+            State::Unknown
+        };
+        match positions.entry(record.frn) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(changes.len());
+                changes.push(Change {
+                    frn: record.frn,
+                    parent_frn: record.parent_frn,
+                    name: record.name,
+                    attributes: record.attributes,
+                    state,
+                });
+            }
+            std::collections::hash_map::Entry::Occupied(slot) => {
+                let change = &mut changes[*slot.get()];
+                // The old name of a rename is not where the file is now.
+                if record.reason & REASON_RENAME_OLD_NAME == 0 {
+                    change.parent_frn = record.parent_frn;
+                    change.name = record.name;
+                    change.attributes = record.attributes;
+                }
+                change.state = state;
+            }
         }
-        change.state = if record.reason & REASON_FILE_DELETE != 0 { State::Gone } else { State::Unknown };
     }
     changes
 }
@@ -256,7 +270,7 @@ fn apply_one(index: &mut SearchIndex, change: &Change, exists: &impl Fn(&Path) -
     true
 }
 
-pub fn record_of(frn: u64) -> u32 {
+fn record_of(frn: u64) -> u32 {
     (frn & RECORD_MASK) as u32
 }
 
