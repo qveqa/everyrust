@@ -159,6 +159,7 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         load_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, true);
+        disable_window_rounding();
 
         let mut app = Self {
             index: None,
@@ -2069,6 +2070,60 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
         egui::ThemePreference::Light
     });
 }
+
+#[cfg(windows)]
+fn disable_window_rounding() {
+    use std::ffi::c_void;
+
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_DONOTROUND: u32 = 1;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumThreadWindows(
+            thread_id: u32,
+            callback: extern "system" fn(isize, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+    }
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            attribute: u32,
+            value: *const c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    extern "system" fn set_sharp(hwnd: isize, _lparam: isize) -> i32 {
+        let preference = DWMWCP_DONOTROUND;
+        // SAFETY: `hwnd` is a valid window handle passed by `EnumThreadWindows`,
+        // and `preference` is a 4-byte `u32` matching `DWMWA_WINDOW_CORNER_PREFERENCE`.
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const preference).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+        1
+    }
+
+    // SAFETY: `GetCurrentThreadId` and `EnumThreadWindows` with a valid static callback
+    // are safe Win32 calls; any non-DWM or Windows 10 window ignores attribute 33.
+    unsafe {
+        EnumThreadWindows(GetCurrentThreadId(), set_sharp, 0);
+    }
+}
+
+#[cfg(not(windows))]
+fn disable_window_rounding() {}
 
 #[cfg(windows)]
 struct IconCache {

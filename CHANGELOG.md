@@ -9,6 +9,7 @@
 - Оптимизировано построение индекса и обход каталогов: при сканировании папки в индекс дерево строится напрямую без промежуточных `PathBuf` для каждого файла, группировка по родителям переведена на линейный проход, добавлен быстрый внутренний хэшер для таблиц поиска.
 - Ускорено чтение и запись списков `.efu`/`.csv`, слияние записей журнала USN, разбор дат ISO 8601 и потоковый экспорт результатов в GUI без промежуточной сборки большой строки в памяти.
 - Исправлена проверка некорректных дат и смещений ISO 8601, очистка отслеживаемых удалённых файлов в GUI при ошибке чтения, удалён мёртвый код и устранены предупреждения `clippy`.
+- Отключено системное скругление углов окна на Windows 11 (`DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND`) для сохранения острых границ, как в оригинале.
 
 ### English
 
@@ -17,6 +18,7 @@
 - Faster index construction and directory scanning: `scan_index` builds `Nodes` directly without per-file `PathBuf` allocations, parent grouping uses linear-time bucket counting, and internal lookup maps use a fast non-cryptographic hasher.
 - Faster `.efu`/`.csv` reading and writing, USN record collapsing, ISO 8601 parsing, and streaming GUI result export via `BufWriter` without allocating a giant string.
 - Fixed validation of malformed ISO 8601 times and timezone offsets, cleanup of `deleted_files` in the GUI on read errors, removed dead code, and resolved all `clippy` warnings.
+- Disabled Windows 11 rounded window corners (`DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND`) to keep sharp window edges.
 
 ## 0.2.8
 
