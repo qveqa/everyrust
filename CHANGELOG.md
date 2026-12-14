@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1
+
+### Русский
+
+- Добавлен установщик `everyrust-installer`: устанавливает `everyrust-gui.exe` в `C:\Program Files\EveryRust\everyrust-gui.exe` и создаёт ярлык `EveryRust.lnk` в `C:\ProgramData\Microsoft\Windows\Start Menu\Programs`.
+
+### English
+
+- Added Windows installer `everyrust-installer`: installs `everyrust-gui.exe` to `C:\Program Files\EveryRust\everyrust-gui.exe` and creates a Start Menu shortcut at `C:\ProgramData\Microsoft\Windows\Start Menu\Programs\EveryRust.lnk`.
+
 ## 0.3.0
 
 ### Русский
