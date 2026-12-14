@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.3
+
+### Русский
+
+- В GUI исправлено выделение строки при нажатии ЛКМ: фон выделения и пунктирная рамка теперь начинаются после иконки, не затрагивая её; текст в строках и заголовках колонок выровнен по визуальному центру глифов.
+- Обновлён интерфейс установщика `everyrust-installer`: аккуратные карточки, подзаголовки шагов, индикатор прогресса и современные кнопки.
+
+### English
+
+- In the GUI, fixed row selection highlight and focus outline to start after the icon so the icon itself is never highlighted, and vertically centered row and header text by glyph visual bounds.
+- Polished the `everyrust-installer` wizard UI with clean cards, step subtitles, progress bar, and modern buttons.
+
 ## 0.3.2
 
 ### Русский

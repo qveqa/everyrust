@@ -1096,6 +1096,16 @@ fn draw_table(
     let mut event = TableEvent::default();
     let widths = *column_widths;
     let table_width: f32 = widths.iter().sum();
+    let cap_galley = ui.painter().layout_no_wrap(
+        "H0".to_owned(),
+        FontId::proportional(FONT_SIZE),
+        Color32::TRANSPARENT,
+    );
+    let cap_center_y = if cap_galley.mesh_bounds.is_positive() {
+        cap_galley.mesh_bounds.center().y
+    } else {
+        cap_galley.size().y / 2.0
+    };
 
     let (header_rect, _) = ui.allocate_exact_size(Vec2::new(width, HEADER_HEIGHT), Sense::hover());
     let blank_header = Rect::from_min_max(
@@ -1194,13 +1204,14 @@ fn draw_table(
             [cell.right_top(), cell.right_bottom()],
             Stroke::new(1.0, divider),
         );
-        let (position, align) = if key == SortKey::Size {
-            (cell.right_center() - Vec2::new(6.0, 0.0), Align2::RIGHT_CENTER)
+        let (text_x, align) = if key == SortKey::Size {
+            (cell.right() - 6.0, Align2::RIGHT_TOP)
         } else {
-            (cell.left_center() + Vec2::new(6.0, 0.0), Align2::LEFT_CENTER)
+            (cell.left() + 6.0, Align2::LEFT_TOP)
         };
+        let text_y = (cell.center().y - cap_center_y).round_to_pixels(ui.pixels_per_point());
         ui.painter().text(
-            position,
+            Pos2::new(text_x, text_y),
             align,
             label,
             FontId::proportional(FONT_SIZE),
@@ -1292,11 +1303,18 @@ fn draw_table(
                     } else {
                         Color32::TRANSPARENT
                     };
-                    if background != Color32::TRANSPARENT {
-                        ui.painter().rect_filled(content_rect, 0.0, background);
+                    let highlight_rect = Rect::from_min_max(
+                        Pos2::new(
+                            (rect.left() + ROW_ICON_SIZE + 4.0).min(content_rect.right()),
+                            content_rect.top(),
+                        ),
+                        content_rect.right_bottom(),
+                    );
+                    if background != Color32::TRANSPARENT && highlight_rect.is_positive() {
+                        ui.painter().rect_filled(highlight_rect, 0.0, background);
                     }
-                    if is_selected {
-                        paint_selection_outline(ui, content_rect, palette.selected_outline);
+                    if is_selected && highlight_rect.is_positive() {
+                        paint_selection_outline(ui, highlight_rect, palette.selected_outline);
                     }
                     let color = if is_selected {
                         palette.selected_text
@@ -1357,7 +1375,7 @@ fn draw_table(
                             } else {
                                 x + inset
                             };
-                            let text_y = rect.center().y - galley.size().y / 2.0;
+                            let text_y = rect.center().y - cap_center_y;
                             let origin = Pos2::new(text_x, text_y).round_to_pixels(ui.pixels_per_point());
                             ui.painter().galley(origin, galley, color);
                         }
