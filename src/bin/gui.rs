@@ -1199,9 +1199,8 @@ fn draw_table(
         } else {
             (cell.left_center() + Vec2::new(6.0, 0.0), Align2::LEFT_CENTER)
         };
-        let label_offset = if active { Vec2::new(0.0, 2.0) } else { Vec2::ZERO };
         ui.painter().text(
-            position + label_offset,
+            position,
             align,
             label,
             FontId::proportional(FONT_SIZE),
@@ -1313,7 +1312,7 @@ fn draw_table(
                         Vec2::splat(ROW_ICON_SIZE),
                     );
                     let icon_rect = icon_rect.round_to_pixels(ui.pixels_per_point());
-                    let opacity = if is_selected { 135 } else { 255 };
+                    let opacity = 255;
                     if let Some(texture) = icons.texture_id(ui.ctx(), &entry) {
                         ui.painter().image(
                             texture,
@@ -2003,6 +2002,8 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     let palette = Palette::new(dark);
     style.spacing.item_spacing = Vec2::new(6.0, 4.0);
     style.spacing.button_padding = Vec2::new(8.0, 3.0);
+    style.spacing.scroll.fade.strength = 0.0;
+    style.spacing.scroll.fade.size = 0.0;
     let mut visuals = if dark {
         egui::Visuals::dark()
     } else {

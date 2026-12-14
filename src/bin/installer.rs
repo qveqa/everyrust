@@ -1,17 +1,14 @@
-//! Windows installer for `everyrust`.
+//! Windows installer and uninstaller for `everyrust`.
 //!
-//! Installs `everyrust-gui.exe` to `C:\Program Files\EveryRust\everyrust-gui.exe`
-//! and creates a Start Menu shortcut at
-//! `C:\ProgramData\Microsoft\Windows\Start Menu\Programs\EveryRust.lnk`.
+//! Installs `everyrust-gui.exe` into `C:\Program Files\EveryRust` (or a chosen
+//! folder), optionally creates Start Menu / Desktop shortcuts, configures
+//! startup launch, and registers `uninstall.exe` in Windows Apps & Features.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(windows)]
-fn main() {
-    if let Err(error) = windows::run() {
-        windows::show_error(&format!("Installation failed:\n\n{error:#}"));
-        std::process::exit(1);
-    }
+fn main() -> eframe::Result<()> {
+    windows::main_entry()
 }
 
 #[cfg(not(windows))]
@@ -22,28 +19,115 @@ fn main() {
 
 #[cfg(windows)]
 mod windows {
-    use std::ffi::c_void;
+    use std::ffi::{c_void, OsStr};
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
 
     use anyhow::{bail, Context, Result};
+    use eframe::egui;
 
     const APP_NAME: &str = "EveryRust";
     const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-    fn install_dir() -> PathBuf {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SettingsStorage {
+        AppData,
+        InstallDir,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Step {
+        Location,
+        Storage,
+        Options,
+        Done,
+        Uninstall,
+        UninstallDone,
+    }
+
+    pub fn main_entry() -> eframe::Result<()> {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let silent = args
+            .iter()
+            .any(|arg| arg.eq_ignore_ascii_case("/S") || arg.eq_ignore_ascii_case("--silent"));
+        let invoked_as_uninstaller = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()))
+            .is_some_and(|stem| stem.contains("uninstall"));
+        let uninstall = invoked_as_uninstaller
+            || args
+                .iter()
+                .any(|arg| arg.eq_ignore_ascii_case("--uninstall"));
+
+        if !is_elevated() && relaunch_as_admin(&args) {
+            return Ok(());
+        }
+
+        if silent {
+            let result = if uninstall {
+                perform_uninstall(&default_install_dir())
+            } else {
+                perform_install(
+                    &default_install_dir(),
+                    true,
+                    true,
+                    true,
+                )
+            };
+            if let Err(error) = result {
+                show_error(&format!("Ошибка:\n\n{error:#}"));
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+
+        let title = if uninstall {
+            format!("Удаление — {APP_NAME}")
+        } else {
+            format!("Установка — {APP_NAME}")
+        };
+        let options = eframe::NativeOptions {
+            run_and_return: false,
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([500.0, 390.0])
+                .with_resizable(false)
+                .with_maximize_button(false)
+                .with_icon(app_icon())
+                .with_title(&title),
+            ..Default::default()
+        };
+        eframe::run_native(
+            &title,
+            options,
+            Box::new(move |cc| Ok(Box::new(InstallerApp::new(cc, uninstall)))),
+        )
+    }
+
+    fn default_install_dir() -> PathBuf {
         let base = std::env::var_os("ProgramFiles")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
         base.join(APP_NAME)
     }
 
-    fn shortcut_path() -> PathBuf {
+    fn installed_dir_from_registry() -> Option<PathBuf> {
+        read_uninstall_install_location().filter(|p| p.exists())
+    }
+
+    fn start_menu_shortcut_path() -> PathBuf {
         let base = std::env::var_os("ProgramData")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
         base.join(r"Microsoft\Windows\Start Menu\Programs")
             .join(format!("{APP_NAME}.lnk"))
+    }
+
+    fn desktop_shortcut_path() -> PathBuf {
+        let base = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("PUBLIC"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"));
+        base.join("Desktop").join(format!("{APP_NAME}.lnk"))
     }
 
     #[cfg(has_embedded_payload)]
@@ -56,105 +140,764 @@ mod windows {
         bail!("installer was built without EVERYRUST_INSTALLER_PAYLOAD")
     }
 
-    pub fn run() -> Result<()> {
-        let args: Vec<String> = std::env::args().skip(1).collect();
-        let silent = args
-            .iter()
-            .any(|arg| arg.eq_ignore_ascii_case("/S") || arg.eq_ignore_ascii_case("--silent"));
-        let uninstall = args
-            .iter()
-            .any(|arg| arg.eq_ignore_ascii_case("--uninstall"));
+    fn required_mb() -> u64 {
+        #[cfg(has_embedded_payload)]
+        {
+            (payload_bytes().map_or(0, |b| b.len()) as u64)
+                .div_ceil(1024 * 1024)
+                .max(1)
+        }
+        #[cfg(not(has_embedded_payload))]
+        {
+            11
+        }
+    }
 
-        if !is_elevated() {
-            if relaunch_as_admin(&args) {
-                return Ok(());
+    struct InstallerApp {
+        step: Step,
+        install_dir: String,
+        storage: SettingsStorage,
+        autostart: bool,
+        start_menu_shortcut: bool,
+        desktop_shortcut: bool,
+        launch_after: bool,
+        error: Option<String>,
+        logo: Option<egui::TextureHandle>,
+    }
+
+    impl InstallerApp {
+        fn new(cc: &eframe::CreationContext<'_>, uninstall: bool) -> Self {
+            load_fonts(&cc.egui_ctx);
+            apply_classic_light_theme(&cc.egui_ctx);
+            let dir = if uninstall {
+                installed_dir_from_registry().unwrap_or_else(default_install_dir)
+            } else {
+                default_install_dir()
+            };
+            let logo = load_logo_texture(&cc.egui_ctx);
+            Self {
+                step: if uninstall { Step::Uninstall } else { Step::Location },
+                install_dir: dir.to_string_lossy().into_owned(),
+                storage: SettingsStorage::AppData,
+                autostart: true,
+                start_menu_shortcut: true,
+                desktop_shortcut: true,
+                launch_after: true,
+                error: None,
+                logo,
             }
-            bail!("Administrator privileges are required to install into Program Files.");
         }
 
-        if uninstall {
-            return run_uninstall(silent);
-        }
-
-        let dir = install_dir();
-        let exe_path = dir.join("everyrust-gui.exe");
-        let lnk_path = shortcut_path();
-
-        if !silent {
-            let prompt = format!(
-                "Install {APP_NAME} {VERSION}?\n\n\
-                 Install folder:\n{}\n\n\
-                 Start Menu shortcut:\n{}",
-                dir.display(),
-                lnk_path.display()
-            );
-            if !ask_ok_cancel(&prompt) {
-                return Ok(());
+        fn header_title(&self) -> &'static str {
+            match self.step {
+                Step::Location => "Место установки",
+                Step::Storage | Step::Options => "Параметры установки",
+                Step::Done => "Установка завершена",
+                Step::Uninstall => "Удаление EveryRust",
+                Step::UninstallDone => "Удаление завершено",
             }
         }
 
+        fn install_now(&mut self) {
+            let dir = PathBuf::from(self.install_dir.trim());
+            if dir.as_os_str().is_empty() {
+                self.error = Some("Укажите папку установки.".to_owned());
+                return;
+            }
+            match perform_install(
+                &dir,
+                self.autostart,
+                self.start_menu_shortcut,
+                self.desktop_shortcut,
+            ) {
+                Ok(()) => {
+                    self.error = None;
+                    self.step = Step::Done;
+                }
+                Err(error) => {
+                    self.error = Some(format!("{error:#}"));
+                }
+            }
+        }
+
+        fn uninstall_now(&mut self) {
+            let dir = PathBuf::from(self.install_dir.trim());
+            match perform_uninstall(&dir) {
+                Ok(()) => {
+                    self.error = None;
+                    self.step = Step::UninstallDone;
+                }
+                Err(error) => {
+                    self.error = Some(format!("{error:#}"));
+                }
+            }
+        }
+    }
+
+    impl eframe::App for InstallerApp {
+        fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+            let ctx = root_ui.ctx().clone();
+            let bg_gray = egui::Color32::from_rgb(240, 240, 240);
+            let border_gray = egui::Color32::from_rgb(212, 212, 212);
+            let text_dark = egui::Color32::from_rgb(24, 24, 24);
+            let muted_gray = egui::Color32::from_rgb(115, 115, 115);
+
+            // Top white header banner.
+            egui::Panel::top("installer_header")
+                .frame(
+                    egui::Frame::new()
+                        .fill(egui::Color32::WHITE)
+                        .inner_margin(egui::Margin::symmetric(16, 12)),
+                )
+                .show(root_ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(self.header_title())
+                                .size(14.5)
+                                .strong()
+                                .color(text_dark),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(tex) = &self.logo {
+                                ui.image(egui::load::SizedTexture::new(tex.id(), [32.0, 32.0]));
+                            }
+                        });
+                    });
+                });
+
+            // Bottom footer with version label and navigation buttons.
+            egui::Panel::bottom("installer_footer")
+                .frame(
+                    egui::Frame::new()
+                        .fill(bg_gray)
+                        .inner_margin(egui::Margin {
+                            left: 16,
+                            right: 16,
+                            top: 8,
+                            bottom: 12,
+                        }),
+                )
+                .show(root_ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("Установка {APP_NAME} {VERSION} (x64)"))
+                                .size(11.5)
+                                .color(muted_gray),
+                        );
+                        let line_y = ui.min_rect().center().y;
+                        let start_x = ui.min_rect().right() + 8.0;
+                        let end_x = ui.max_rect().right();
+                        if end_x > start_x {
+                            ui.painter().line_segment(
+                                [egui::pos2(start_x, line_y), egui::pos2(end_x, line_y)],
+                                egui::Stroke::new(1.0, border_gray),
+                            );
+                        }
+                    });
+                    ui.add_space(10.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let btn_size = egui::vec2(88.0, 24.0);
+                        match self.step {
+                            Step::Location => {
+                                if ui.add_sized(btn_size, egui::Button::new("Отмена")).clicked() {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                                if ui.add_sized(btn_size, primary_button("Далее")).clicked() {
+                                    self.error = None;
+                                    self.step = Step::Storage;
+                                }
+                            }
+                            Step::Storage => {
+                                if ui.add_sized(btn_size, egui::Button::new("Отмена")).clicked() {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                                if ui.add_sized(btn_size, primary_button("Далее")).clicked() {
+                                    self.error = None;
+                                    self.step = Step::Options;
+                                }
+                                if ui.add_sized(btn_size, egui::Button::new("Назад")).clicked() {
+                                    self.error = None;
+                                    self.step = Step::Location;
+                                }
+                            }
+                            Step::Options => {
+                                if ui.add_sized(btn_size, egui::Button::new("Отмена")).clicked() {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                                if ui.add_sized(btn_size, primary_button("Установить")).clicked() {
+                                    self.install_now();
+                                }
+                                if ui.add_sized(btn_size, egui::Button::new("Назад")).clicked() {
+                                    self.error = None;
+                                    self.step = Step::Storage;
+                                }
+                            }
+                            Step::Done => {
+                                if ui.add_sized(btn_size, primary_button("Готово")).clicked() {
+                                    if self.launch_after {
+                                        let exe = PathBuf::from(self.install_dir.trim())
+                                            .join("everyrust-gui.exe");
+                                        let _ = std::process::Command::new(exe).spawn();
+                                    }
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                            }
+                            Step::Uninstall => {
+                                if ui.add_sized(btn_size, egui::Button::new("Отмена")).clicked() {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                                if ui.add_sized(btn_size, primary_button("Удалить")).clicked() {
+                                    self.uninstall_now();
+                                }
+                            }
+                            Step::UninstallDone => {
+                                if ui.add_sized(btn_size, primary_button("Готово")).clicked() {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                            }
+                        }
+                    });
+                });
+
+            // Main content area.
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(bg_gray)
+                        .stroke(egui::Stroke::new(1.0, border_gray))
+                        .inner_margin(egui::Margin::symmetric(18, 16)),
+                )
+                .show(root_ui, |ui| {
+                    match self.step {
+                        Step::Location => {
+                            ui.label(
+                                egui::RichText::new("Папка установки:")
+                                    .size(12.5)
+                                    .color(text_dark),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                let browse_w = 88.0;
+                                let edit_w = (ui.available_width() - browse_w - 8.0).max(120.0);
+                                ui.add_sized(
+                                    [edit_w, 22.0],
+                                    egui::TextEdit::singleline(&mut self.install_dir),
+                                );
+                                if ui
+                                    .add_sized([browse_w, 22.0], egui::Button::new("Обзор..."))
+                                    .clicked()
+                                {
+                                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                        let chosen = if folder
+                                            .file_name()
+                                            .is_some_and(|n| n.eq_ignore_ascii_case(APP_NAME))
+                                        {
+                                            folder
+                                        } else {
+                                            folder.join(APP_NAME)
+                                        };
+                                        self.install_dir = chosen.to_string_lossy().into_owned();
+                                    }
+                                }
+                            });
+                            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Для установки потребуется не менее {} МБ свободного места на диске.",
+                                        required_mb()
+                                    ))
+                                    .size(12.0)
+                                    .color(text_dark),
+                                );
+                            });
+                        }
+                        Step::Storage => {
+                            group_box(ui, "Хранение настроек и данных", |ui| {
+                                ui.radio_value(
+                                    &mut self.storage,
+                                    SettingsStorage::AppData,
+                                    "%LOCALAPPDATA%\\EveryRust (рекомендуется)",
+                                );
+                                ui.radio_value(
+                                    &mut self.storage,
+                                    SettingsStorage::InstallDir,
+                                    "Папка установки",
+                                );
+                            });
+                        }
+                        Step::Options => {
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            ui.checkbox(&mut self.autostart, "Запускать при загрузке системы");
+                            ui.checkbox(&mut self.start_menu_shortcut, "Ярлык в меню \"Пуск\"");
+                            ui.checkbox(&mut self.desktop_shortcut, "Ярлык на рабочем столе");
+                        }
+                        Step::Done => {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{APP_NAME} {VERSION} успешно установлен в:\n{}",
+                                    self.install_dir.trim()
+                                ))
+                                .size(12.5)
+                                .color(text_dark),
+                            );
+                            ui.add_space(12.0);
+                            ui.checkbox(&mut self.launch_after, "Запустить EveryRust");
+                        }
+                        Step::Uninstall => {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Будет удалён {APP_NAME} из папки:\n{}",
+                                    self.install_dir.trim()
+                                ))
+                                .size(12.5)
+                                .color(text_dark),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Также будут удалены ярлыки в меню \"Пуск\", на рабочем столе и запись автозапуска.",
+                                )
+                                .size(12.0)
+                                .color(muted_gray),
+                            );
+                        }
+                        Step::UninstallDone => {
+                            ui.label(
+                                egui::RichText::new(format!("{APP_NAME} успешно удалён."))
+                                    .size(12.5)
+                                    .color(text_dark),
+                            );
+                        }
+                    }
+
+                    if let Some(error) = &self.error {
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new(error)
+                                .size(12.0)
+                                .color(egui::Color32::from_rgb(190, 35, 35)),
+                        );
+                    }
+                });
+        }
+    }
+
+    fn primary_button(label: &str) -> egui::Button<'_> {
+        egui::Button::new(label)
+            .stroke(egui::Stroke::new(1.5, egui::Color32::from_rgb(0, 120, 215)))
+    }
+
+    fn group_box(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+        ui.label(
+            egui::RichText::new(title)
+                .size(12.0)
+                .color(egui::Color32::from_rgb(40, 40, 40)),
+        );
+        egui::Frame::new()
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(212, 212, 212)))
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                add_contents(ui);
+            });
+    }
+
+    fn perform_install(
+        dir: &Path,
+        autostart: bool,
+        start_menu_shortcut: bool,
+        desktop_shortcut: bool,
+    ) -> Result<()> {
         let bytes = payload_bytes()?;
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("cannot create {}", dir.display()))?;
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("не удалось создать папку {}", dir.display()))?;
 
+        let exe_path = dir.join("everyrust-gui.exe");
         let tmp_path = dir.join("everyrust-gui.exe.tmp");
         std::fs::write(&tmp_path, bytes)
-            .with_context(|| format!("cannot write {}", tmp_path.display()))?;
+            .with_context(|| format!("не удалось записать {}", tmp_path.display()))?;
         if let Err(error) = std::fs::rename(&tmp_path, &exe_path) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(error).with_context(|| {
                 format!(
-                    "cannot replace {} (close {APP_NAME} if it is running and try again)",
+                    "не удалось обновить {} (закройте {APP_NAME}, если он запущен, и повторите)",
                     exe_path.display()
                 )
             });
         }
 
-        if let Some(parent) = lnk_path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("cannot create {}", parent.display()))?;
+        let uninstall_exe = dir.join("uninstall.exe");
+        if let Ok(current_exe) = std::env::current_exe() {
+            if current_exe != uninstall_exe {
+                let _ = std::fs::copy(&current_exe, &uninstall_exe);
+            }
         }
-        create_shortcut(
-            &lnk_path,
-            &exe_path,
-            &dir,
-            "Fast local file search for Windows",
-        )
-        .with_context(|| format!("cannot create shortcut {}", lnk_path.display()))?;
+        let _ = register_uninstall_entry(dir, &exe_path, &uninstall_exe);
 
-        if !silent {
-            let done = format!("{APP_NAME} {VERSION} has been installed.\n\nLaunch {APP_NAME} now?");
-            if ask_yes_no(&done) {
-                let _ = std::process::Command::new(&exe_path).spawn();
+        if start_menu_shortcut {
+            let lnk = start_menu_shortcut_path();
+            if let Some(parent) = lnk.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("не удалось создать {}", parent.display()))?;
+            }
+            create_shortcut(&lnk, &exe_path, dir, "Fast local file search for Windows")
+                .with_context(|| format!("не удалось создать ярлык {}", lnk.display()))?;
+        }
+
+        if desktop_shortcut {
+            let lnk = desktop_shortcut_path();
+            if let Some(parent) = lnk.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("не удалось создать {}", parent.display()))?;
+            }
+            create_shortcut(&lnk, &exe_path, dir, "Fast local file search for Windows")
+                .with_context(|| format!("не удалось создать ярлык {}", lnk.display()))?;
+        }
+
+        set_autostart(autostart, &exe_path)?;
+        Ok(())
+    }
+
+    fn perform_uninstall(dir: &Path) -> Result<()> {
+        for lnk in [
+            start_menu_shortcut_path(),
+            desktop_shortcut_path(),
+            PathBuf::from(r"C:\Users\Public\Desktop").join(format!("{APP_NAME}.lnk")),
+        ] {
+            if lnk.exists() {
+                let _ = std::fs::remove_file(&lnk);
+            }
+        }
+        let _ = set_autostart(false, Path::new(""));
+        let _ = remove_uninstall_entry();
+
+        let exe_path = dir.join("everyrust-gui.exe");
+        if exe_path.exists() {
+            std::fs::remove_file(&exe_path)
+                .with_context(|| format!("не удалось удалить {} (закройте {APP_NAME})", exe_path.display()))?;
+        }
+
+        let uninstall_exe = dir.join("uninstall.exe");
+        if let Ok(current) = std::env::current_exe() {
+            if current == uninstall_exe {
+                schedule_self_delete(&uninstall_exe, dir);
+                return Ok(());
+            }
+        }
+        if uninstall_exe.exists() {
+            let _ = std::fs::remove_file(&uninstall_exe);
+        }
+        let _ = std::fs::remove_dir(dir);
+        Ok(())
+    }
+
+    fn schedule_self_delete(exe: &Path, dir: &Path) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let cmd = format!(
+            "ping -n 2 127.0.0.1 >nul & del /f /q \"{}\" & rmdir \"{}\"",
+            exe.display(),
+            dir.display()
+        );
+        let _ = std::process::Command::new("cmd.exe")
+            .args(["/C", &cmd])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+
+    // ----- Windows Registry helpers (Autostart & Uninstall) -----
+
+    const HKEY_CURRENT_USER: isize = -2147483647;
+    const HKEY_LOCAL_MACHINE: isize = -2147483646;
+    const KEY_READ: u32 = 0x20019;
+    const KEY_WRITE: u32 = 0x20006;
+    const REG_SZ: u32 = 1;
+    const REG_DWORD: u32 = 4;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegCreateKeyExW(
+            hkey: isize,
+            sub_key: *const u16,
+            reserved: u32,
+            class: *mut u16,
+            options: u32,
+            sam_desired: u32,
+            security_attributes: *const c_void,
+            phk_result: *mut isize,
+            disposition: *mut u32,
+        ) -> i32;
+        fn RegOpenKeyExW(
+            hkey: isize,
+            sub_key: *const u16,
+            options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: *mut u32,
+            dw_type: *mut u32,
+            data: *mut u8,
+            cb_data: *mut u32,
+        ) -> i32;
+        fn RegDeleteValueW(hkey: isize, value_name: *const u16) -> i32;
+        fn RegDeleteKeyW(hkey: isize, sub_key: *const u16) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    fn set_autostart(enabled: bool, exe_path: &Path) -> Result<()> {
+        let subkey = str_to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Run");
+        let name = str_to_wide_null(APP_NAME);
+        let mut hkey = 0isize;
+        // SAFETY: `subkey` is a valid NUL-terminated UTF-16 string and `hkey` receives the handle.
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            )
+        };
+        if status != 0 {
+            bail!("RegCreateKeyExW(Run) failed: {status}");
+        }
+        if enabled {
+            let value = format!("\"{}\" --no-elevate", exe_path.display());
+            let wide = str_to_wide_null(&value);
+            // SAFETY: `wide` is valid UTF-16 with NUL terminator; byte length is `wide.len() * 2`.
+            let rc = unsafe {
+                RegSetValueExW(
+                    hkey,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    wide.as_ptr().cast(),
+                    (wide.len() * 2) as u32,
+                )
+            };
+            unsafe { RegCloseKey(hkey) };
+            anyhow::ensure!(rc == 0, "RegSetValueExW(Run) failed: {rc}");
+        } else {
+            // SAFETY: `hkey` is open and `name` is NUL-terminated.
+            unsafe {
+                RegDeleteValueW(hkey, name.as_ptr());
+                RegCloseKey(hkey);
             }
         }
         Ok(())
     }
 
-    fn run_uninstall(silent: bool) -> Result<()> {
-        let dir = install_dir();
-        let exe_path = dir.join("everyrust-gui.exe");
-        let lnk_path = shortcut_path();
+    const UNINSTALL_SUBKEY: &str =
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\EveryRust";
 
-        if !silent && !ask_ok_cancel(&format!("Uninstall {APP_NAME}?")) {
-            return Ok(());
+    fn register_uninstall_entry(dir: &Path, exe: &Path, uninstall_exe: &Path) -> Result<()> {
+        let subkey = str_to_wide_null(UNINSTALL_SUBKEY);
+        let mut hkey = 0isize;
+        // SAFETY: `subkey` is NUL-terminated and `hkey` receives the opened/created key handle.
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            )
+        };
+        if status != 0 {
+            bail!("RegCreateKeyExW(Uninstall) failed: {status}");
         }
-        if lnk_path.exists() {
-            std::fs::remove_file(&lnk_path)
-                .with_context(|| format!("cannot remove {}", lnk_path.display()))?;
-        }
-        if exe_path.exists() {
-            std::fs::remove_file(&exe_path)
-                .with_context(|| format!("cannot remove {}", exe_path.display()))?;
-        }
-        let _ = std::fs::remove_dir(&dir);
-        if !silent {
-            show_info(&format!("{APP_NAME} has been uninstalled."));
-        }
+        let set_str = |key: &str, val: &str| {
+            let k = str_to_wide_null(key);
+            let v = str_to_wide_null(val);
+            // SAFETY: `hkey` is open, `k` and `v` are NUL-terminated UTF-16 slices.
+            unsafe {
+                RegSetValueExW(
+                    hkey,
+                    k.as_ptr(),
+                    0,
+                    REG_SZ,
+                    v.as_ptr().cast(),
+                    (v.len() * 2) as u32,
+                );
+            }
+        };
+        let set_dword = |key: &str, val: u32| {
+            let k = str_to_wide_null(key);
+            // SAFETY: `hkey` is open and `val` is a 4-byte `u32`.
+            unsafe {
+                RegSetValueExW(
+                    hkey,
+                    k.as_ptr(),
+                    0,
+                    REG_DWORD,
+                    (&raw const val).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        };
+
+        set_str("DisplayName", APP_NAME);
+        set_str("DisplayVersion", VERSION);
+        set_str("Publisher", APP_NAME);
+        set_str("InstallLocation", &dir.display().to_string());
+        set_str("DisplayIcon", &exe.display().to_string());
+        set_str(
+            "UninstallString",
+            &format!("\"{}\" --uninstall", uninstall_exe.display()),
+        );
+        set_dword("NoModify", 1);
+        set_dword("NoRepair", 1);
+
+        // SAFETY: `hkey` was opened above.
+        unsafe { RegCloseKey(hkey) };
         Ok(())
     }
 
-    fn to_wide_null(text: &std::ffi::OsStr) -> Result<Vec<u16>> {
+    fn read_uninstall_install_location() -> Option<PathBuf> {
+        let subkey = str_to_wide_null(UNINSTALL_SUBKEY);
+        let value_name = str_to_wide_null("InstallLocation");
+        let mut hkey = 0isize;
+        // SAFETY: `subkey` is NUL-terminated.
+        if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) }
+            != 0
+        {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let mut bytes = (buf.len() * 2) as u32;
+        let mut kind = 0u32;
+        // SAFETY: `hkey` is open and `buf` has capacity `bytes`.
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                buf.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        unsafe { RegCloseKey(hkey) };
+        if rc != 0 || kind != REG_SZ {
+            return None;
+        }
+        let units = (bytes as usize / 2).min(buf.len());
+        let len = buf[..units].iter().position(|&u| u == 0).unwrap_or(units);
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+    }
+
+    fn remove_uninstall_entry() -> Result<()> {
+        let subkey = str_to_wide_null(UNINSTALL_SUBKEY);
+        // SAFETY: `subkey` is NUL-terminated.
+        unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, subkey.as_ptr()) };
+        Ok(())
+    }
+
+    // ----- Theme, fonts, and icon -----
+
+    fn app_icon() -> egui::IconData {
+        let image = image::load_from_memory_with_format(
+            include_bytes!("../../assets/logo.ico"),
+            image::ImageFormat::Ico,
+        )
+        .expect("decode bundled EveryRust icon")
+        .into_rgba8();
+        egui::IconData {
+            width: image.width(),
+            height: image.height(),
+            rgba: image.into_raw(),
+        }
+    }
+
+    fn load_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+        let image = image::load_from_memory_with_format(
+            include_bytes!("../../assets/logo.ico"),
+            image::ImageFormat::Ico,
+        )
+        .ok()?
+        .into_rgba8();
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            [image.width() as usize, image.height() as usize],
+            &image.into_raw(),
+        );
+        Some(ctx.load_texture("installer-logo", color, egui::TextureOptions::LINEAR))
+    }
+
+    fn load_fonts(ctx: &egui::Context) {
+        let mut fonts = egui::FontDefinitions::default();
+        for candidate in [
+            r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\tahoma.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+        ] {
+            if let Ok(bytes) = std::fs::read(candidate) {
+                let font = egui::FontData::from_owned(bytes);
+                fonts.font_data.insert("ui".to_owned(), font.into());
+                if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                    family.insert(0, "ui".to_owned());
+                }
+                break;
+            }
+        }
+        ctx.set_fonts(fonts);
+    }
+
+    fn apply_classic_light_theme(ctx: &egui::Context) {
+        let mut style = (*ctx.style_of(egui::Theme::Light)).clone();
+        let mut visuals = egui::Visuals::light();
+        visuals.panel_fill = egui::Color32::from_rgb(240, 240, 240);
+        visuals.window_fill = visuals.panel_fill;
+        visuals.extreme_bg_color = egui::Color32::WHITE;
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(253, 253, 253);
+        visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(253, 253, 253);
+        visuals.widgets.inactive.bg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(173, 173, 173));
+        visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(229, 241, 251);
+        visuals.widgets.hovered.bg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0, 120, 215));
+        visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(204, 228, 247);
+        visuals.selection.bg_fill = egui::Color32::from_rgb(0, 120, 215);
+        visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+        style.visuals = visuals;
+        style.spacing.scroll.fade.strength = 0.0;
+        style.spacing.scroll.fade.size = 0.0;
+        style.visuals.window_corner_radius = egui::CornerRadius::ZERO;
+        for widget in [
+            &mut style.visuals.widgets.noninteractive,
+            &mut style.visuals.widgets.inactive,
+            &mut style.visuals.widgets.hovered,
+            &mut style.visuals.widgets.active,
+            &mut style.visuals.widgets.open,
+        ] {
+            widget.corner_radius = egui::CornerRadius::from(2.0);
+        }
+        ctx.set_style_of(egui::Theme::Light, style);
+        ctx.set_theme(egui::ThemePreference::Light);
+    }
+
+    // ----- Win32 ShellLink, UAC, MessageBox -----
+
+    fn to_wide_null(text: &OsStr) -> Result<Vec<u16>> {
         let mut wide: Vec<u16> = text.encode_wide().collect();
         if wide.contains(&0) {
             bail!("unexpected NUL character in path");
@@ -362,41 +1105,24 @@ mod windows {
         quoted
     }
 
-    fn message_box(text: &str, flags: u32) -> i32 {
+    fn show_error(text: &str) {
         #[link(name = "user32")]
         extern "system" {
             fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, flags: u32) -> i32;
         }
+        const MB_OK: u32 = 0x0;
+        const MB_ICONERROR: u32 = 0x10;
         let text_w = str_to_wide_null(text);
         let title_w = str_to_wide_null(&format!("{APP_NAME} {VERSION} Setup"));
         // SAFETY: `text_w` and `title_w` are valid NUL-terminated UTF-16 strings.
-        unsafe { MessageBoxW(0, text_w.as_ptr(), title_w.as_ptr(), flags) }
-    }
-
-    fn ask_ok_cancel(text: &str) -> bool {
-        const MB_OKCANCEL: u32 = 0x1;
-        const MB_ICONINFORMATION: u32 = 0x40;
-        const IDOK: i32 = 1;
-        message_box(text, MB_OKCANCEL | MB_ICONINFORMATION) == IDOK
-    }
-
-    fn ask_yes_no(text: &str) -> bool {
-        const MB_YESNO: u32 = 0x4;
-        const MB_ICONINFORMATION: u32 = 0x40;
-        const IDYES: i32 = 6;
-        message_box(text, MB_YESNO | MB_ICONINFORMATION) == IDYES
-    }
-
-    fn show_info(text: &str) {
-        const MB_OK: u32 = 0x0;
-        const MB_ICONINFORMATION: u32 = 0x40;
-        message_box(text, MB_OK | MB_ICONINFORMATION);
-    }
-
-    pub fn show_error(text: &str) {
-        const MB_OK: u32 = 0x0;
-        const MB_ICONERROR: u32 = 0x10;
-        message_box(text, MB_OK | MB_ICONERROR);
+        unsafe {
+            MessageBoxW(
+                0,
+                text_w.as_ptr(),
+                title_w.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
     }
 }
 

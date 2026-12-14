@@ -4,11 +4,13 @@
 
 ### Русский
 
-- Добавлен установщик `everyrust-installer`: устанавливает `everyrust-gui.exe` в `C:\Program Files\EveryRust\everyrust-gui.exe` и создаёт ярлык `EveryRust.lnk` в `C:\ProgramData\Microsoft\Windows\Start Menu\Programs`.
+- Добавлен пошаговый графический установщик и деинсталлятор `everyrust-installer`: выбор папки установки (по умолчанию `C:\Program Files\EveryRust`), выбор хранения данных, опции автозапуска при старте Windows, ярлыка в меню «Пуск» (`C:\ProgramData\Microsoft\Windows\Start Menu\Programs\EveryRust.lnk`) и ярлыка на рабочем столе (`EveryRust.lnk`), а также `uninstall.exe` и регистрация в «Установке и удалении программ».
+- В GUI убрано затемнение иконки при выделении строки, выровнен заголовок активной колонки и отключено затенение по краям `ScrollArea`.
 
 ### English
 
-- Added Windows installer `everyrust-installer`: installs `everyrust-gui.exe` to `C:\Program Files\EveryRust\everyrust-gui.exe` and creates a Start Menu shortcut at `C:\ProgramData\Microsoft\Windows\Start Menu\Programs\EveryRust.lnk`.
+- Added wizard GUI installer and uninstaller `everyrust-installer`: install location selection (`C:\Program Files\EveryRust` by default), data storage option, startup launch toggle, Start Menu (`C:\ProgramData\Microsoft\Windows\Start Menu\Programs\EveryRust.lnk`) and Desktop (`EveryRust.lnk`) shortcuts, plus `uninstall.exe` and Windows Apps & Features registration.
+- In the GUI, removed icon dimming on row selection, centered the active column header label, and disabled `ScrollArea` edge fade gradients.
 
 ## 0.3.0
 
