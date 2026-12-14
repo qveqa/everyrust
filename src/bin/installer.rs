@@ -1009,9 +1009,16 @@ mod windows {
             if let Ok(bytes) = std::fs::read(candidate) {
                 let font = egui::FontData::from_owned(bytes);
                 fonts.font_data.insert("ui".to_owned(), font.into());
-                if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                    family.insert(0, "ui".to_owned());
-                }
+                fonts
+                    .families
+                    .entry(egui::FontFamily::Proportional)
+                    .or_default()
+                    .insert(0, "ui".to_owned());
+                fonts
+                    .families
+                    .entry(egui::FontFamily::Monospace)
+                    .or_default()
+                    .push("ui".to_owned());
                 break;
             }
         }

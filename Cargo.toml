@@ -1,6 +1,6 @@
 [package]
 name = "everyrust"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2021"
 description = "Fast local file search for Windows"
 license = "MIT"
@@ -25,7 +25,7 @@ path = "src/lib.rs"
 anyhow = "1"
 chrono = "0.4.45"
 csv = "1"
-eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.37.0", default-features = false, features = ["glow"] }
 image = { version = "0.25", default-features = false, features = ["ico"] }
 memchr = "2"
 mimalloc = { version = "0.1", default-features = false }

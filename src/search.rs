@@ -52,11 +52,72 @@ pub struct Query {
 }
 
 #[derive(Clone)]
+struct AsciiCaseLiteral {
+    lower: Box<[u8]>,
+    first_lo: u8,
+    first_hi: u8,
+    fallback: Box<Finder<'static>>,
+}
+
+impl AsciiCaseLiteral {
+    fn new(lower: &[u8]) -> Self {
+        let first_lo = lower.first().copied().unwrap_or(0);
+        let first_hi = first_lo.to_ascii_uppercase();
+        Self {
+            lower: lower.to_vec().into_boxed_slice(),
+            first_lo,
+            first_hi,
+            fallback: Box::new(Finder::new(lower).into_owned()),
+        }
+    }
+
+    #[inline]
+    fn matches_ascii(&self, hay: &[u8]) -> bool {
+        let nlen = self.lower.len();
+        if hay.len() < nlen {
+            return false;
+        }
+        if nlen == 0 {
+            return true;
+        }
+        if nlen == 1 {
+            return if self.first_lo == self.first_hi {
+                memchr::memchr(self.first_lo, hay).is_some()
+            } else {
+                memchr::memchr2(self.first_lo, self.first_hi, hay).is_some()
+            };
+        }
+        let limit = hay.len() - nlen;
+        let tail = &self.lower[1..];
+        let mut pos = 0;
+        if self.first_lo == self.first_hi {
+            while let Some(found) = memchr::memchr(self.first_lo, &hay[pos..=limit]) {
+                let idx = pos + found;
+                if hay[idx + 1..idx + nlen].eq_ignore_ascii_case(tail) {
+                    return true;
+                }
+                pos = idx + 1;
+            }
+        } else {
+            while let Some(found) = memchr::memchr2(self.first_lo, self.first_hi, &hay[pos..=limit]) {
+                let idx = pos + found;
+                if hay[idx + 1..idx + nlen].eq_ignore_ascii_case(tail) {
+                    return true;
+                }
+                pos = idx + 1;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Clone)]
 enum GlobKind {
     Suffix(Vec<u8>),
     Prefix(Vec<u8>),
     PrefixSuffix(Vec<u8>, Vec<u8>),
-    Contains(Box<Finder<'static>>),
+    ContainsExact(Box<Finder<'static>>),
+    ContainsCase(Box<AsciiCaseLiteral>),
 }
 
 #[derive(Clone)]
@@ -68,6 +129,8 @@ struct GlobPattern {
 #[derive(Clone)]
 enum Term {
     Literal(Box<Finder<'static>>),
+    AsciiCase(Box<AsciiCaseLiteral>),
+    UnicodeCase(Box<Finder<'static>>),
     AnyLine,
     Glob(Box<GlobPattern>),
     /// Wildcard, regular expression, or whole-word pattern.
@@ -117,16 +180,26 @@ impl Query {
         if !index.is_live(entry_index) {
             return false;
         }
-        if !self.options.match_path {
-            return self.matches_text(index.name(entry_index), index.name_lower(entry_index));
-        }
         thread_local! {
             static BUFFERS: RefCell<(Vec<u32>, String, String)> = RefCell::default();
         }
         BUFFERS.with(|buffers| {
             let (chain, original, lowered) = &mut *buffers.borrow_mut();
+            if !self.options.match_path {
+                return self.matches_name(index, entry_index, lowered);
+            }
             self.matches_path(index, entry_index, chain, original, lowered)
         })
+    }
+
+    #[inline]
+    fn matches_name(&self, index: &SearchIndex, entry_index: usize, scratch: &mut String) -> bool {
+        self.matches_text(
+            index.name(entry_index),
+            index.has_non_ascii(entry_index),
+            None,
+            Some(scratch),
+        )
     }
 
     #[inline]
@@ -144,18 +217,40 @@ impl Query {
             self.needs_original.then_some(original),
             self.needs_lowered.then_some(lowered),
         );
+        let orig = if self.needs_original { original.as_str() } else { "" };
+        let non_ascii = if self.needs_original {
+            !orig.is_ascii()
+        } else {
+            !lowered.is_ascii()
+        };
         self.matches_text(
-            if self.needs_original { original } else { "" },
-            if self.needs_lowered { lowered } else { "" },
+            orig,
+            non_ascii,
+            self.needs_lowered.then_some(lowered.as_str()),
+            None,
         )
     }
 
     #[inline]
-    fn matches_text(&self, original: &str, lowered: &str) -> bool {
+    fn matches_text(
+        &self,
+        original: &str,
+        non_ascii: bool,
+        pre_lowered: Option<&str>,
+        mut scratch: Option<&mut String>,
+    ) -> bool {
+        let mut scratch_ready = false;
         self.alternatives.iter().any(|terms| {
-            terms
-                .iter()
-                .all(|term| term.matches(original, lowered, self.options.case_sensitive))
+            terms.iter().all(|term| {
+                term.matches(
+                    original,
+                    non_ascii,
+                    pre_lowered,
+                    scratch.as_deref_mut(),
+                    &mut scratch_ready,
+                    self.options.case_sensitive,
+                )
+            })
         })
     }
 }
@@ -166,20 +261,14 @@ fn required_forms(alternatives: &[Vec<Term>], case_sensitive: bool) -> (bool, bo
     let mut has_any_line = false;
     for term in alternatives.iter().flatten() {
         match term {
-            Term::Literal(_) => {
-                if case_sensitive {
-                    needs_original = true;
-                } else {
-                    needs_lowered = true;
-                }
-            }
+            Term::Literal(_) | Term::Regex(_) => needs_original = true,
+            Term::AsciiCase(_) | Term::UnicodeCase(_) => needs_lowered = true,
             Term::Glob(glob) => {
                 needs_original = true;
-                if matches!(glob.kind, GlobKind::Contains(_)) && !case_sensitive {
+                if matches!(glob.kind, GlobKind::ContainsCase(_)) && !case_sensitive {
                     needs_lowered = true;
                 }
             }
-            Term::Regex(_) => needs_original = true,
             Term::AnyLine => has_any_line = true,
         }
     }
@@ -191,8 +280,14 @@ fn required_forms(alternatives: &[Vec<Term>], case_sensitive: bool) -> (bool, bo
 
 impl GlobPattern {
     #[inline]
-    fn matches(&self, original: &str, lowered: &str, case_sensitive: bool) -> bool {
-        if !original.is_ascii() {
+    fn matches(
+        &self,
+        original: &str,
+        non_ascii: bool,
+        pre_lowered: Option<&str>,
+        case_sensitive: bool,
+    ) -> bool {
+        if non_ascii {
             return self.fallback.is_match(original);
         }
         let bytes = original.as_bytes();
@@ -210,10 +305,11 @@ impl GlobPattern {
                     && ascii_bytes_match(&bytes[..prefix.len()], prefix, case_sensitive)
                     && ascii_bytes_match(&bytes[bytes.len() - suffix.len()..], suffix, case_sensitive)
             }
-            GlobKind::Contains(finder) => {
-                let hay = if case_sensitive { original } else { lowered };
-                finder.find(hay.as_bytes()).is_some()
-            }
+            GlobKind::ContainsExact(finder) => finder.find(bytes).is_some(),
+            GlobKind::ContainsCase(lit) => match pre_lowered {
+                Some(lowered) => lit.fallback.find(lowered.as_bytes()).is_some(),
+                None => lit.matches_ascii(bytes),
+            },
         };
         matched && memchr::memchr(b'\n', bytes).is_none()
     }
@@ -228,19 +324,66 @@ fn ascii_bytes_match(hay: &[u8], needle: &[u8], case_sensitive: bool) -> bool {
     }
 }
 
+#[inline]
+fn ensure_lower<'a>(
+    original: &str,
+    pre_lowered: Option<&'a str>,
+    scratch: Option<&'a mut String>,
+    scratch_ready: &mut bool,
+) -> &'a str {
+    if let Some(lowered) = pre_lowered {
+        return lowered;
+    }
+    let scratch = scratch.expect("scratch buffer required when pre_lowered is None");
+    if !*scratch_ready {
+        scratch.clear();
+        for ch in original.chars() {
+            scratch.extend(ch.to_lowercase());
+        }
+        *scratch_ready = true;
+    }
+    scratch.as_str()
+}
+
 impl Term {
     #[inline]
-    fn matches(&self, original: &str, lowered: &str, case_sensitive: bool) -> bool {
+    fn matches(
+        &self,
+        original: &str,
+        non_ascii: bool,
+        pre_lowered: Option<&str>,
+        scratch: Option<&mut String>,
+        scratch_ready: &mut bool,
+        case_sensitive: bool,
+    ) -> bool {
         match self {
-            Term::Literal(finder) => {
-                let text = if case_sensitive { original } else { lowered };
-                finder.find(text.as_bytes()).is_some()
+            Term::Literal(finder) => finder.find(original.as_bytes()).is_some(),
+            Term::AsciiCase(lit) => {
+                if let Some(lowered) = pre_lowered {
+                    return lit.fallback.find(lowered.as_bytes()).is_some();
+                }
+                if !non_ascii {
+                    return lit.matches_ascii(original.as_bytes());
+                }
+                let lowered = ensure_lower(original, None, scratch, scratch_ready);
+                lit.fallback.find(lowered.as_bytes()).is_some()
+            }
+            Term::UnicodeCase(finder) => {
+                if !non_ascii {
+                    return false;
+                }
+                let lowered = ensure_lower(original, pre_lowered, scratch, scratch_ready);
+                finder.find(lowered.as_bytes()).is_some()
             }
             Term::AnyLine => {
-                let text = if !original.is_empty() { original } else { lowered };
+                let text = if !original.is_empty() {
+                    original
+                } else {
+                    pre_lowered.unwrap_or("")
+                };
                 memchr::memchr(b'\n', text.as_bytes()).is_none()
             }
-            Term::Glob(glob) => glob.matches(original, lowered, case_sensitive),
+            Term::Glob(glob) => glob.matches(original, non_ascii, pre_lowered, case_sensitive),
             Term::Regex(regex) => regex.is_match(original),
         }
     }
@@ -295,11 +438,25 @@ pub fn filter_ordered_indices(index: &SearchIndex, query: &Query, order: &[usize
     filter_indices(index, query, order.par_iter().copied())
 }
 
+/// Filters a list of `u32` entry indexes while preserving its existing order.
+pub fn filter_ordered_u32(index: &SearchIndex, query: &Query, order: &[u32]) -> Vec<u32> {
+    filter_indices_map(index, query, order.par_iter().map(|&id| id as usize), |id| id as u32)
+}
+
 fn filter_indices(
     index: &SearchIndex,
     query: &Query,
     indices: impl IndexedParallelIterator<Item = usize>,
 ) -> Vec<usize> {
+    filter_indices_map(index, query, indices, |id| id)
+}
+
+fn filter_indices_map<T: Send>(
+    index: &SearchIndex,
+    query: &Query,
+    indices: impl IndexedParallelIterator<Item = usize>,
+    convert: fn(usize) -> T,
+) -> Vec<T> {
     let uses_regex = query
         .alternatives
         .iter()
@@ -312,19 +469,30 @@ fn filter_indices(
                 || (query.clone(), Vec::new(), String::new(), String::new()),
                 |(query, chain, original, lowered), i| {
                     (index.is_live(i) && query.matches_path(index, i, chain, original, lowered))
-                        .then_some(i)
+                        .then(|| convert(i))
                 },
             )
             .filter_map(|hit| hit)
             .collect()
     } else if uses_regex {
-        // Each worker gets its own regex scratch space.
+        // Each worker gets its own regex and lowercase scratch space.
         indices
-            .map_init(|| query.clone(), |query, i| query.matches(index, i).then_some(i))
+            .map_init(
+                || (query.clone(), String::new()),
+                |(query, scratch), i| {
+                    (index.is_live(i) && query.matches_name(index, i, scratch))
+                        .then(|| convert(i))
+                },
+            )
             .filter_map(|hit| hit)
             .collect()
     } else {
-        indices.filter(|&i| query.matches(index, i)).collect()
+        indices
+            .map_init(String::new, |scratch, i| {
+                (index.is_live(i) && query.matches_name(index, i, scratch)).then(|| convert(i))
+            })
+            .filter_map(|hit| hit)
+            .collect()
     }
 }
 
@@ -362,13 +530,79 @@ pub fn sort_hits(index: &SearchIndex, hits: &mut [usize], sort: SortKey, descend
             .map(|&hit| sort_entry(index, hit, sort, descending))
             .collect()
     };
-    if sort == SortKey::Name && hits.len() >= PAR_THRESHOLD {
-        sort_by_name_msd(index, &mut keyed, ranks, descending, 0);
+    sort_keyed(index, &mut keyed, ranks, sort, descending);
+    if hits.len() >= PAR_THRESHOLD {
         hits.par_iter_mut()
             .zip(keyed.par_iter())
             .for_each(|(hit, sorted)| *hit = sorted.id as usize);
+    } else {
+        for (hit, sorted) in hits.iter_mut().zip(&keyed) {
+            *hit = sorted.id as usize;
+        }
+    }
+}
+
+/// Sorts `u32` hit indexes according to `sort`.
+pub fn sort_hits_u32(index: &SearchIndex, hits: &mut [u32], sort: SortKey, descending: bool) {
+    if hits.len() <= 1 {
         return;
     }
+    let direct = |ordering: Ordering| if descending { ordering.reverse() } else { ordering };
+    let ranks = index.path_ranks();
+    let path_order = |a: usize, b: usize| match ranks {
+        Some(ranks) => ranks[a].cmp(&ranks[b]),
+        None => a.cmp(&b),
+    };
+    const PAR_THRESHOLD: usize = 4096;
+    if sort == SortKey::Path {
+        let cmp = |&a: &u32, &b: &u32| {
+            direct(path_order(a as usize, b as usize)).then_with(|| a.cmp(&b))
+        };
+        if hits.len() >= PAR_THRESHOLD {
+            hits.par_sort_unstable_by(cmp);
+        } else {
+            hits.sort_unstable_by(cmp);
+        }
+        return;
+    }
+    let mut keyed: Vec<SortEntry> = if hits.len() >= PAR_THRESHOLD {
+        hits.par_iter()
+            .map(|&hit| sort_entry(index, hit as usize, sort, descending))
+            .collect()
+    } else {
+        hits.iter()
+            .map(|&hit| sort_entry(index, hit as usize, sort, descending))
+            .collect()
+    };
+    sort_keyed(index, &mut keyed, ranks, sort, descending);
+    if hits.len() >= PAR_THRESHOLD {
+        hits.par_iter_mut()
+            .zip(keyed.par_iter())
+            .for_each(|(hit, sorted)| *hit = sorted.id);
+    } else {
+        for (hit, sorted) in hits.iter_mut().zip(&keyed) {
+            *hit = sorted.id;
+        }
+    }
+}
+
+fn sort_keyed(
+    index: &SearchIndex,
+    keyed: &mut [SortEntry],
+    ranks: Option<&[u32]>,
+    sort: SortKey,
+    descending: bool,
+) {
+    const PAR_THRESHOLD: usize = 4096;
+    if sort == SortKey::Name && keyed.len() >= PAR_THRESHOLD {
+        sort_by_name_msd(index, keyed, ranks, descending, 0);
+        return;
+    }
+    let direct = |ordering: Ordering| if descending { ordering.reverse() } else { ordering };
+    let path_order = |a: usize, b: usize| match ranks {
+        Some(ranks) => ranks[a].cmp(&ranks[b]),
+        None => a.cmp(&b),
+    };
     let cmp = |left: &SortEntry, right: &SortEntry| {
         left.missing
             .cmp(&right.missing)
@@ -377,22 +611,16 @@ pub fn sort_hits(index: &SearchIndex, hits: &mut [usize], sort: SortKey, descend
                 let a = left.id as usize;
                 let b = right.id as usize;
                 let tie = match sort {
-                    SortKey::Name => index.name_lower(a).cmp(index.name_lower(b)),
+                    SortKey::Name => cmp_names_ignore_case(index, a, b, 0),
                     _ => Ordering::Equal,
                 };
                 direct(tie.then_with(|| path_order(a, b))).then_with(|| a.cmp(&b))
             })
     };
-    if hits.len() >= PAR_THRESHOLD {
+    if keyed.len() >= PAR_THRESHOLD {
         keyed.par_sort_unstable_by(cmp);
-        hits.par_iter_mut()
-            .zip(keyed.par_iter())
-            .for_each(|(hit, sorted)| *hit = sorted.id as usize);
     } else {
         keyed.sort_unstable_by(cmp);
-        for (hit, sorted) in hits.iter_mut().zip(&keyed) {
-            *hit = sorted.id as usize;
-        }
     }
 }
 
@@ -407,15 +635,9 @@ fn sort_by_name_msd(
         return;
     }
     if offset > 0 {
+        let mut scratch = String::new();
         for entry in slice.iter_mut() {
-            let name = index.name_lower(entry.id as usize).as_bytes();
-            let mut prefix = [0u8; 8];
-            if offset < name.len() {
-                let tail = &name[offset..];
-                let len = tail.len().min(8);
-                prefix[..len].copy_from_slice(&tail[..len]);
-            }
-            let raw = u64::from_be_bytes(prefix);
+            let raw = name_prefix_lower(index, entry.id as usize, offset, &mut scratch);
             entry.key = if descending { !raw } else { raw };
         }
     }
@@ -444,7 +666,7 @@ fn sort_by_name_msd(
         }
         let raw_key = if descending { !key } else { key };
         let last_byte = (raw_key & 0xFF) as u8;
-        if last_byte == 0 && !run.iter().any(|e| index.name_lower(e.id as usize).as_bytes().contains(&0)) {
+        if last_byte == 0 && !run.iter().any(|e| index.name(e.id as usize).as_bytes().contains(&0)) {
             // All names in this run ended cleanly within this 8-byte chunk; only break ties by path.
             let tie_cmp = |left: &SortEntry, right: &SortEntry| {
                 let (a, b) = (left.id as usize, right.id as usize);
@@ -458,9 +680,7 @@ fn sort_by_name_msd(
         } else if run.len() < 64 || offset >= 64 {
             run.sort_unstable_by(|left, right| {
                 let (a, b) = (left.id as usize, right.id as usize);
-                let tail_a = index.name_lower(a).as_bytes();
-                let tail_b = index.name_lower(b).as_bytes();
-                let cmp = tail_a.get(offset..).unwrap_or(&[]).cmp(tail_b.get(offset..).unwrap_or(&[]));
+                let cmp = cmp_names_ignore_case(index, a, b, offset);
                 direct(cmp.then_with(|| path_order(a, b))).then_with(|| a.cmp(&b))
             });
         } else {
@@ -474,6 +694,80 @@ fn sort_by_name_msd(
     } else if let Some(run) = sub_slices.into_iter().next() {
         sort_by_name_msd(index, run, ranks, descending, offset + 8);
     }
+}
+
+#[inline]
+fn name_prefix_lower_first8(index: &SearchIndex, id: usize) -> u64 {
+    let mut prefix = [0u8; 8];
+    let name = index.name(id);
+    if !index.has_non_ascii(id) {
+        let bytes = name.as_bytes();
+        let len = bytes.len().min(8);
+        for (dst, &src) in prefix[..len].iter_mut().zip(&bytes[..len]) {
+            *dst = src.to_ascii_lowercase();
+        }
+    } else {
+        let mut filled = 0;
+        for ch in name.chars() {
+            for lc in ch.to_lowercase() {
+                let mut enc = [0u8; 4];
+                let bytes = lc.encode_utf8(&mut enc).as_bytes();
+                let take = bytes.len().min(8 - filled);
+                prefix[filled..filled + take].copy_from_slice(&bytes[..take]);
+                filled += take;
+                if filled == 8 {
+                    return u64::from_be_bytes(prefix);
+                }
+            }
+        }
+    }
+    u64::from_be_bytes(prefix)
+}
+
+#[inline]
+fn name_prefix_lower(index: &SearchIndex, id: usize, offset: usize, scratch: &mut String) -> u64 {
+    if !index.has_non_ascii(id) {
+        let bytes = index.name(id).as_bytes();
+        let mut prefix = [0u8; 8];
+        if offset < bytes.len() {
+            let tail = &bytes[offset..];
+            let len = tail.len().min(8);
+            for (dst, &src) in prefix[..len].iter_mut().zip(&tail[..len]) {
+                *dst = src.to_ascii_lowercase();
+            }
+        }
+        return u64::from_be_bytes(prefix);
+    }
+    scratch.clear();
+    index.push_name_lower(id, scratch);
+    let bytes = scratch.as_bytes();
+    let mut prefix = [0u8; 8];
+    if offset < bytes.len() {
+        let tail = &bytes[offset..];
+        let len = tail.len().min(8);
+        prefix[..len].copy_from_slice(&tail[..len]);
+    }
+    u64::from_be_bytes(prefix)
+}
+
+#[inline]
+fn cmp_names_ignore_case(index: &SearchIndex, a: usize, b: usize, offset: usize) -> Ordering {
+    if !index.has_non_ascii(a) && !index.has_non_ascii(b) {
+        let ta = index.name(a).as_bytes().get(offset..).unwrap_or(&[]);
+        let tb = index.name(b).as_bytes().get(offset..).unwrap_or(&[]);
+        for (&x, &y) in ta.iter().zip(tb.iter()) {
+            let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        return ta.len().cmp(&tb.len());
+    }
+    let la = index.name_lower(a);
+    let lb = index.name_lower(b);
+    let ta = la.as_bytes().get(offset..).unwrap_or(&[]);
+    let tb = lb.as_bytes().get(offset..).unwrap_or(&[]);
+    ta.cmp(tb)
 }
 
 #[derive(Clone, Copy)]
@@ -508,18 +802,11 @@ fn sort_entry(index: &SearchIndex, id: usize, sort: SortKey, descending: bool) -
             id: id as u32,
             missing: false,
         },
-        SortKey::Name => {
-            // The first eight bytes, zero-padded, order like the whole name.
-            let mut prefix = [0; 8];
-            let name = index.name_lower(id).as_bytes();
-            let length = name.len().min(8);
-            prefix[..length].copy_from_slice(&name[..length]);
-            SortEntry {
-                key: direct(u64::from_be_bytes(prefix)),
-                id: id as u32,
-                missing: false,
-            }
-        }
+        SortKey::Name => SortEntry {
+            key: direct(name_prefix_lower_first8(index, id)),
+            id: id as u32,
+            missing: false,
+        },
         SortKey::Path => SortEntry {
             key: 0,
             id: id as u32,
@@ -601,6 +888,37 @@ pub fn insert_sorted_indices(
     *order = merged;
 }
 
+/// Inserts new or changed entries into an existing sorted `u32` order.
+pub fn insert_sorted_u32(
+    index: &SearchIndex,
+    order: &mut Vec<u32>,
+    updated: &[usize],
+    sort: SortKey,
+    descending: bool,
+) {
+    if updated.is_empty() {
+        return;
+    }
+    let compare = |a: usize, b: usize| compare_entries(index, a, b, sort, descending).then_with(|| a.cmp(&b));
+    let mut updated: Vec<u32> = updated.iter().map(|&id| id as u32).collect();
+    updated.sort_by(|&a, &b| compare(a as usize, b as usize));
+    let positions: Vec<usize> = updated
+        .iter()
+        .map(|&new| {
+            order.partition_point(|&existing| compare(existing as usize, new as usize) != Ordering::Greater)
+        })
+        .collect();
+    let mut merged = Vec::with_capacity(order.len() + updated.len());
+    let mut last = 0;
+    for (&new, &position) in updated.iter().zip(&positions) {
+        merged.extend_from_slice(&order[last..position]);
+        merged.push(new);
+        last = position;
+    }
+    merged.extend_from_slice(&order[last..]);
+    *order = merged;
+}
+
 fn compare_entries(
     index: &SearchIndex,
     a: usize,
@@ -609,7 +927,7 @@ fn compare_entries(
     descending: bool,
 ) -> Ordering {
     let ordering = match sort {
-        SortKey::Name => index.name_lower(a).cmp(index.name_lower(b)),
+        SortKey::Name => cmp_names_ignore_case(index, a, b, 0),
         SortKey::Path => Ordering::Equal,
         SortKey::Size => {
             let left_size = index.size(a).filter(|_| !index.is_dir(a));
@@ -701,12 +1019,15 @@ fn compile_term(raw: &str, options: SearchOptions) -> Result<Term> {
         let pattern = format!(r"(?:^|[^\p{{L}}\p{{N}}_]){escaped}(?:[^\p{{L}}\p{{N}}_]|$)");
         return Ok(Term::Regex(build_regex(&pattern, options.case_sensitive)?));
     }
-    let literal = if options.case_sensitive {
-        std::borrow::Cow::Borrowed(raw)
+    if options.case_sensitive {
+        return Ok(Term::Literal(Box::new(Finder::new(raw.as_bytes()).into_owned())));
+    }
+    let lowered = raw.to_lowercase();
+    if lowered.is_ascii() {
+        Ok(Term::AsciiCase(Box::new(AsciiCaseLiteral::new(lowered.as_bytes()))))
     } else {
-        std::borrow::Cow::Owned(raw.to_lowercase())
-    };
-    Ok(Term::Literal(Box::new(Finder::new(literal.as_bytes()).into_owned())))
+        Ok(Term::UnicodeCase(Box::new(Finder::new(lowered.as_bytes()).into_owned())))
+    }
 }
 
 fn compile_ascii_glob(raw: &str, case_sensitive: bool) -> Option<GlobKind> {
@@ -735,7 +1056,10 @@ fn compile_ascii_glob(raw: &str, case_sensitive: bool) -> Option<GlobKind> {
         let inner = &raw[1..raw.len() - 1];
         if !inner.is_empty() && !inner.contains('*') {
             let needle = to_needle(inner);
-            return Some(GlobKind::Contains(Box::new(Finder::new(&needle).into_owned())));
+            if case_sensitive {
+                return Some(GlobKind::ContainsExact(Box::new(Finder::new(&needle).into_owned())));
+            }
+            return Some(GlobKind::ContainsCase(Box::new(AsciiCaseLiteral::new(&needle))));
         }
     }
     None
@@ -1003,5 +1327,39 @@ mod tests {
         let mut mp = options();
         mp.match_path = true;
         assert_eq!(run(&[r"C:\work\отчёт.dll", r"C:\work\a\b\n.dll"], "*.dll", mp), ["n.dll", "отчёт.dll"]);
+    }
+
+    #[test]
+    fn u32_search_sort_and_unicode_case_match_usize_paths() {
+        let paths = [
+            "AlphaReport.txt",
+            "beta_отчёт.TXT",
+            "gamma_README.md",
+            "Отчёт_финал.doc",
+            "delta.log",
+        ];
+        let index = SearchIndex::new(entries(&paths), false);
+        let mut order_u32 = index.ids_u32();
+        let mut order_usize = index.ids();
+        for sort in [SortKey::Name, SortKey::Path, SortKey::Size, SortKey::Modified] {
+            for desc in [false, true] {
+                sort_hits_u32(&index, &mut order_u32, sort, desc);
+                sort_hits(&index, &mut order_usize, sort, desc);
+                let u32_as_usize: Vec<usize> = order_u32.iter().map(|&x| x as usize).collect();
+                assert_eq!(u32_as_usize, order_usize, "{sort:?} {desc}");
+            }
+        }
+        sort_hits_u32(&index, &mut order_u32, SortKey::Name, false);
+        for (text, expected) in [
+            ("readme", vec!["gamma_README.md"]),
+            ("отчёт", vec!["beta_отчёт.TXT", "Отчёт_финал.doc"]),
+            ("*report*", vec!["AlphaReport.txt"]),
+            ("a", vec!["AlphaReport.txt", "beta_отчёт.TXT", "delta.log", "gamma_README.md"]),
+        ] {
+            let query = Query::parse(text, options()).unwrap();
+            let hits = filter_ordered_u32(&index, &query, &order_u32);
+            let got: Vec<&str> = hits.iter().map(|&id| index.name(id as usize)).collect();
+            assert_eq!(got, expected, "query: {text}");
+        }
     }
 }

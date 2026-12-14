@@ -239,19 +239,19 @@ pub fn apply_paths(index: &mut SearchIndex, changes: HashMap<PathBuf, Option<Ent
 }
 
 /// Brings a sorted result order up to date after changes.
-pub fn update_order(index: &SearchIndex, order: &mut Vec<usize>, sort: (SortKey, bool), applied: &Applied) {
+pub fn update_order(index: &SearchIndex, order: &mut Vec<u32>, sort: (SortKey, bool), applied: &Applied) {
     if sort.0 == SortKey::Path && applied.folders_moved {
         // Paths below a moved folder changed; sort again.
-        *order = index.ids();
-        search::sort_hits(index, order, sort.0, sort.1);
+        *order = index.ids_u32();
+        search::sort_hits_u32(index, order, sort.0, sort.1);
         return;
     }
     let mut touched = vec![false; index.len()];
     for &id in applied.removed.iter().chain(&applied.updated) {
         touched[id] = true;
     }
-    order.retain(|&id| !touched[id]);
-    search::insert_sorted_indices(index, order, &applied.updated, sort.0, sort.1);
+    order.retain(|&id| !touched[id as usize]);
+    search::insert_sorted_u32(index, order, &applied.updated, sort.0, sort.1);
 }
 
 #[cfg(test)]
@@ -286,11 +286,11 @@ mod tests {
             true,
         );
         let sort = (SortKey::Size, true);
-        let mut order = index.ids();
-        search::sort_hits(&index, &mut order, sort.0, sort.1);
+        let mut order = index.ids_u32();
+        search::sort_hits_u32(&index, &mut order, sort.0, sort.1);
         let options = SearchOptions { match_path: true, ..Default::default() };
         let query = Query::parse("new", options).unwrap();
-        assert!(search::filter_ordered_indices(&index, &query, &order).is_empty());
+        assert!(search::filter_ordered_u32(&index, &query, &order).is_empty());
 
         let changes = HashMap::from([
             (PathBuf::from("sub"), None),
@@ -303,14 +303,14 @@ mod tests {
         update_order(&index, &mut order, sort, &applied);
         assert_eq!(index.live_len(), 4);
         let outside = index.find(Path::new("outside.txt")).unwrap();
-        let names = |ids: &[usize]| ids.iter().map(|&id| index.name(id).to_owned()).collect::<Vec<_>>();
+        let names = |ids: &[u32]| ids.iter().map(|&id| index.name(id as usize).to_owned()).collect::<Vec<_>>();
         assert_eq!(names(&order), ["outside.txt", "new-large.txt", "new.txt", "keep.txt"]);
         assert_eq!(index.size(outside), Some(2 * GIB));
-        let hits = search::filter_ordered_indices(&index, &query, &order);
+        let hits = search::filter_ordered_u32(&index, &query, &order);
         assert_eq!(names(&hits), ["new-large.txt", "new.txt"]);
 
-        let mut paths = index.ids();
-        search::sort_hits(&index, &mut paths, SortKey::Path, false);
+        let mut paths = index.ids_u32();
+        search::sort_hits_u32(&index, &mut paths, SortKey::Path, false);
         assert_eq!(names(&paths), ["keep.txt", "new-large.txt", "new.txt", "outside.txt"]);
     }
 }

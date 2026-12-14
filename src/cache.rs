@@ -4,7 +4,7 @@
 //! The file holds a short header (the indexed root and the journal position)
 //! followed by the index nodes as flat arrays (see [`SearchIndex::encode`]).
 
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
@@ -23,45 +23,71 @@ pub struct Saved {
 
 /// Encodes the index of `root`.
 pub fn encode(root: &Path, index: &SearchIndex, journal: Option<JournalState>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(index.live_len() * 64);
-    out.extend_from_slice(MAGIC);
+    let mut out = Vec::new();
+    let _ = encode_writer(root, index, journal, &mut out);
+    out
+}
+
+/// Streams the encoded index of `root` directly into `out`.
+pub fn encode_writer<W: Write>(
+    root: &Path,
+    index: &SearchIndex,
+    journal: Option<JournalState>,
+    out: &mut W,
+) -> Result<()> {
+    out.write_all(MAGIC)?;
     let root = root.as_os_str().as_encoded_bytes();
-    out.extend_from_slice(&(root.len() as u32).to_le_bytes());
-    out.extend_from_slice(root);
+    out.write_all(&(root.len() as u32).to_le_bytes())?;
+    out.write_all(root)?;
     match journal {
         Some(journal) => {
-            out.push(1);
-            out.extend_from_slice(&journal.id.to_le_bytes());
-            out.extend_from_slice(&journal.next_usn.to_le_bytes());
+            out.write_all(&[1])?;
+            out.write_all(&journal.id.to_le_bytes())?;
+            out.write_all(&journal.next_usn.to_le_bytes())?;
         }
-        None => out.push(0),
+        None => out.write_all(&[0])?,
     }
-    index.encode(&mut out);
-    out
+    index.encode_writer(out)?;
+    Ok(())
 }
 
 /// Decodes a file made by [`encode`]. Fails when the file is damaged or
 /// belongs to another root.
 pub fn decode(root: &Path, bytes: &[u8]) -> Result<Saved> {
-    ensure!(bytes.get(..MAGIC.len()) == Some(MAGIC.as_slice()), "not an index file");
-    let mut position = MAGIC.len();
-    let mut take = |length: usize| -> Result<&[u8]> {
-        let slice = bytes.get(position..position + length).context("damaged index file")?;
-        position += length;
-        Ok(slice)
-    };
-    let root_length = u32::from_le_bytes(take(4)?.try_into()?) as usize;
-    ensure!(take(root_length)? == root.as_os_str().as_encoded_bytes(), "the index file is for another folder");
-    let journal = if take(1)?[0] != 0 {
+    let mut cursor = std::io::Cursor::new(bytes);
+    decode_reader(root, &mut cursor, bytes.len() as u64)
+}
+
+/// Streams and decodes a file made by [`encode`] or [`save_index`].
+pub fn decode_reader<R: Read>(root: &Path, reader: &mut R, total_bytes: u64) -> Result<Saved> {
+    let mut magic = [0u8; MAGIC.len()];
+    reader.read_exact(&mut magic).context("damaged index file")?;
+    ensure!(&magic == MAGIC, "not an index file");
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf).context("damaged index file")?;
+    let root_length = u32::from_le_bytes(len_buf) as usize;
+    ensure!((root_length as u64) <= total_bytes, "damaged index file");
+    let mut root_buf = vec![0u8; root_length];
+    reader.read_exact(&mut root_buf).context("damaged index file")?;
+    ensure!(
+        root_buf == root.as_os_str().as_encoded_bytes(),
+        "the index file is for another folder"
+    );
+    let mut has_journal = [0u8; 1];
+    reader.read_exact(&mut has_journal).context("damaged index file")?;
+    let journal = if has_journal[0] != 0 {
+        let mut buf = [0u8; 16];
+        reader.read_exact(&mut buf).context("damaged index file")?;
         Some(JournalState {
-            id: u64::from_le_bytes(take(8)?.try_into()?),
-            next_usn: i64::from_le_bytes(take(8)?.try_into()?),
+            id: u64::from_le_bytes(buf[..8].try_into()?),
+            next_usn: i64::from_le_bytes(buf[8..].try_into()?),
         })
     } else {
         None
     };
-    let (nodes, used) = Nodes::decode(&bytes[position..])?;
-    ensure!(position + used == bytes.len(), "damaged index file");
+    let nodes = Nodes::decode_reader(reader, total_bytes)?;
+    let mut trailing = [0u8; 1];
+    ensure!(reader.read(&mut trailing)? == 0, "damaged index file");
     Ok(Saved {
         index: SearchIndex::from_nodes(nodes, true),
         journal,
@@ -83,10 +109,30 @@ pub fn save(file: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Reads and decodes the index file of `root`.
+/// Streams the index directly to disk via a 64 KiB buffer without allocating
+/// the full serialized image in RAM.
+pub fn save_index(file: &Path, root: &Path, index: &SearchIndex, journal: Option<JournalState>) -> Result<()> {
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let temporary = file.with_extension("tmp");
+    {
+        let out_file = std::fs::File::create(&temporary)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, out_file);
+        encode_writer(root, index, journal, &mut writer)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+    }
+    std::fs::rename(&temporary, file)?;
+    Ok(())
+}
+
+/// Reads and decodes the index file of `root` by streaming through a 64 KiB buffer.
 pub fn load(file: &Path, root: &Path) -> Result<Saved> {
-    let bytes = std::fs::read(file)?;
-    decode(root, &bytes)
+    let file_handle = std::fs::File::open(file)?;
+    let total_bytes = file_handle.metadata()?.len();
+    let mut reader = BufReader::with_capacity(64 * 1024, file_handle);
+    decode_reader(root, &mut reader, total_bytes)
 }
 
 #[cfg(test)]
@@ -161,5 +207,27 @@ mod tests {
             damaged[position] ^= 0xFF;
             let _ = decode(Path::new("/v"), &damaged);
         }
+    }
+
+    #[test]
+    fn streaming_save_index_and_slim_mode_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.bin");
+        let mut e1 = entry("/c/Alpha.txt", false);
+        e1.created = Some(555);
+        let e2 = entry("/c/Папка", true);
+        let mut index = SearchIndex::new(vec![e1, e2], false);
+        index.strip_extra_meta();
+        let journal = Some(JournalState { id: 42, next_usn: 1024 });
+        save_index(&path, Path::new("/c"), &index, journal).unwrap();
+        let saved = load(&path, Path::new("/c")).unwrap();
+        assert_eq!(saved.journal, journal);
+        assert_eq!(listing(&saved.index), listing(&index));
+        let alpha = (0..saved.index.len()).find(|&i| saved.index.name(i) == "Alpha.txt").unwrap();
+        assert_eq!(saved.index.created(alpha), None);
+        assert_eq!(saved.index.attributes(alpha), None);
+        assert!(!saved.index.has_non_ascii(alpha));
+        let folder = (0..saved.index.len()).find(|&i| saved.index.name(i) == "Папка").unwrap();
+        assert!(saved.index.has_non_ascii(folder));
     }
 }

@@ -1,9 +1,9 @@
 //! A compact file index: a tree of names, as Everything keeps it.
 //!
 //! Each node stores its parent, its name, and its metadata in flat arrays.
-//! Names live in two shared text buffers (original and lowercase), so a node
-//! costs about 45 bytes plus its name twice, instead of a full path per file.
-//! Full paths are built on demand.
+//! Names live in one shared UTF-8 buffer, so a node costs about 37 bytes (or 25
+//! bytes without `created`/attributes) plus its name once, instead of a full
+//! path per file. Full paths and case-insensitive comparisons work on demand.
 //!
 //! Node ids stay stable while the index changes: removed nodes are marked dead
 //! and skipped. When the index is built, ids follow the path order (see
@@ -15,6 +15,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::hash::Hasher;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -34,6 +35,8 @@ const HAS_MODIFIED: u8 = 4;
 const HAS_CREATED: u8 = 8;
 const HAS_ATTRIBUTES: u8 = 16;
 const DEAD: u8 = 32;
+const NON_ASCII: u8 = 64;
+const ENCODE_NO_EXTRA_META: u8 = 2;
 
 /// The folder a node lives in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -114,22 +117,54 @@ pub struct Nodes {
     records: Vec<u32>,
     /// The record of the volume root folder and its root number.
     root_record: Option<(u32, u32)>,
+    /// When true, `created` and `attributes` vectors stay empty to save RAM.
+    omit_extra_meta: bool,
 }
 
 impl Nodes {
     pub fn with_capacity(nodes: usize, name_bytes: usize) -> Self {
+        Self::with_capacity_options(nodes, name_bytes, false)
+    }
+
+    pub fn with_capacity_options(nodes: usize, name_bytes: usize, omit_extra_meta: bool) -> Self {
         Self {
             parent: Vec::with_capacity(nodes),
             name_at: Vec::with_capacity(nodes),
             name_len: Vec::with_capacity(nodes),
             size: Vec::with_capacity(nodes),
             modified: Vec::with_capacity(nodes),
-            created: Vec::with_capacity(nodes),
-            attributes: Vec::with_capacity(nodes),
+            created: if omit_extra_meta { Vec::new() } else { Vec::with_capacity(nodes) },
+            attributes: if omit_extra_meta { Vec::new() } else { Vec::with_capacity(nodes) },
             flags: Vec::with_capacity(nodes),
             names: String::with_capacity(name_bytes),
+            omit_extra_meta,
             ..Self::default()
         }
+    }
+
+    /// Drops `created` timestamps and `attributes` arrays to reduce memory usage
+    /// when the caller does not display or export them.
+    pub fn strip_extra_meta(&mut self) {
+        self.omit_extra_meta = true;
+        self.created = Vec::new();
+        self.attributes = Vec::new();
+        for flags in &mut self.flags {
+            *flags &= !(HAS_CREATED | HAS_ATTRIBUTES);
+        }
+    }
+
+    /// Releases spare capacity across all internal buffers after bulk construction.
+    pub fn shrink_to_fit(&mut self) {
+        self.parent.shrink_to_fit();
+        self.name_at.shrink_to_fit();
+        self.name_len.shrink_to_fit();
+        self.size.shrink_to_fit();
+        self.modified.shrink_to_fit();
+        self.created.shrink_to_fit();
+        self.attributes.shrink_to_fit();
+        self.flags.shrink_to_fit();
+        self.names.shrink_to_fit();
+        self.records.shrink_to_fit();
     }
 
     pub fn len(&self) -> usize {
@@ -154,39 +189,47 @@ impl Nodes {
     /// Adds a node and returns its id.
     pub fn push(&mut self, parent: Parent, name: &OsStr, meta: Meta, record: Option<u32>) -> u32 {
         let id = self.parent.len() as u32;
-        match name.to_str() {
+        let non_ascii = match name.to_str() {
             Some(text) => self.push_name(text),
             None => {
-                self.push_name(&name.to_string_lossy());
+                let lossy = name.to_string_lossy();
+                let non_ascii = self.push_name(&lossy);
                 self.exact.insert(id, name.to_owned());
+                non_ascii
             }
-        }
-        self.push_rest(parent, meta, record);
+        };
+        self.push_rest(parent, meta, record, non_ascii);
         id
     }
 
     /// Adds a node whose name is valid Unicode.
     pub fn push_str(&mut self, parent: Parent, name: &str, meta: Meta, record: Option<u32>) -> u32 {
         let id = self.parent.len() as u32;
-        self.push_name(name);
-        self.push_rest(parent, meta, record);
+        let non_ascii = self.push_name(name);
+        self.push_rest(parent, meta, record, non_ascii);
         id
     }
 
-    fn push_name(&mut self, name: &str) {
+    fn push_name(&mut self, name: &str) -> bool {
         let name = truncate(name, u16::MAX as usize);
         self.name_at.push(self.names.len() as u32);
         self.name_len.push(name.len() as u16);
         self.names.push_str(name);
+        !name.is_ascii()
     }
 
-    fn push_rest(&mut self, parent: Parent, meta: Meta, record: Option<u32>) {
+    fn push_rest(&mut self, parent: Parent, meta: Meta, record: Option<u32>, non_ascii: bool) {
         self.parent.push(parent.encode());
         self.size.push(meta.size.unwrap_or(0));
         self.modified.push(meta.modified.unwrap_or(0));
-        self.created.push(meta.created.unwrap_or(0));
-        self.attributes.push(meta.attributes.unwrap_or(0));
-        self.flags.push(meta.flags());
+        let mut flags = meta.flags() | if non_ascii { NON_ASCII } else { 0 };
+        if self.omit_extra_meta {
+            flags &= !(HAS_CREATED | HAS_ATTRIBUTES);
+        } else {
+            self.created.push(meta.created.unwrap_or(0));
+            self.attributes.push(meta.attributes.unwrap_or(0));
+        }
+        self.flags.push(flags);
         if let Some(record) = record {
             self.records.resize(self.parent.len() - 1, NONE);
             self.records.push(record);
@@ -326,6 +369,7 @@ impl Nodes {
             }
         }
         drop((names, sorted));
+        nodes.shrink_to_fit();
         // Freeing the paths takes a while; do it on another thread.
         std::thread::spawn(move || drop(entries));
         nodes
@@ -346,9 +390,6 @@ fn truncate(text: &str, max: usize) -> &str {
 /// The searchable index.
 pub struct SearchIndex {
     nodes: Nodes,
-    lower_at: Vec<u32>,
-    lower_len: Vec<u16>,
-    lower: String,
     root_text: Vec<String>,
     root_lower: Vec<String>,
     dead_roots: Vec<bool>,
@@ -383,52 +424,13 @@ impl SearchIndex {
         if !nodes.records.is_empty() {
             nodes.records.resize(count, NONE);
         }
-        // Lowercase names in parallel chunks, then join the chunks.
-        const CHUNK: usize = 1 << 15;
-        let chunks: Vec<(String, Vec<u32>, Vec<u16>)> = (0..count.div_ceil(CHUNK))
-            .into_par_iter()
-            .map(|chunk| {
-                let range = chunk * CHUNK..((chunk + 1) * CHUNK).min(count);
-                let byte_cap = if range.is_empty() {
-                    0
-                } else {
-                    let start = nodes.name_at[range.start] as usize;
-                    let last = range.end - 1;
-                    (nodes.name_at[last] as usize + nodes.name_len[last] as usize).saturating_sub(start)
-                };
-                let mut text = String::with_capacity(byte_cap);
-                let mut at = Vec::with_capacity(range.len());
-                let mut len = Vec::with_capacity(range.len());
-                for id in range {
-                    let start = text.len();
-                    push_lowercase(&mut text, nodes_name(&nodes, id));
-                    let name = truncate(&text[start..], u16::MAX as usize).len();
-                    text.truncate(start + name);
-                    at.push(start as u32);
-                    len.push(name as u16);
-                }
-                (text, at, len)
-            })
-            .collect();
-        let total: usize = chunks.iter().map(|(text, _, _)| text.len()).sum();
-        let mut lower = String::with_capacity(total);
-        let mut lower_at = Vec::with_capacity(count);
-        let mut lower_len = Vec::with_capacity(count);
-        for (text, at, len) in chunks {
-            let base = lower.len() as u32;
-            lower.push_str(&text);
-            lower_at.extend(at.into_iter().map(|offset| offset + base));
-            lower_len.extend(len);
-        }
+        nodes.shrink_to_fit();
         let root_text: Vec<String> = nodes.roots.iter().map(|root| root.to_string_lossy().into_owned()).collect();
         let root_lower = root_text.iter().map(|root| root.to_lowercase()).collect();
         let dead_roots = vec![false; nodes.roots.len()];
         let dead = nodes.flags.iter().filter(|&&flags| flags & DEAD != 0).count();
         let mut index = Self {
             nodes,
-            lower_at,
-            lower_len,
-            lower,
             root_text,
             root_lower,
             dead_roots,
@@ -445,6 +447,11 @@ impl SearchIndex {
         index.root_record = index.nodes.root_record;
         index.build_records();
         index
+    }
+
+    /// Drops `created` timestamps and `attributes` to save RAM in views that do not use them.
+    pub fn strip_extra_meta(&mut self) {
+        self.nodes.strip_extra_meta();
     }
 
     fn build_records(&mut self) {
@@ -521,17 +528,45 @@ impl SearchIndex {
         (0..self.len()).filter(|&id| self.is_live(id)).collect()
     }
 
+    /// The `u32` ids of all files and folders, in id order.
+    pub fn ids_u32(&self) -> Vec<u32> {
+        if self.dead == 0 {
+            return (0..self.len() as u32).collect();
+        }
+        (0..self.len())
+            .filter(|&id| self.is_live(id))
+            .map(|id| id as u32)
+            .collect()
+    }
+
     pub fn has_records(&self) -> bool {
         !self.nodes.records.is_empty()
     }
 
+    #[inline]
+    pub fn has_non_ascii(&self, id: usize) -> bool {
+        self.nodes.flags[id] & NON_ASCII != 0
+    }
+
+    #[inline]
     pub fn name(&self, id: usize) -> &str {
         nodes_name(&self.nodes, id)
     }
 
-    pub fn name_lower(&self, id: usize) -> &str {
-        let start = self.lower_at[id] as usize;
-        &self.lower[start..start + self.lower_len[id] as usize]
+    pub fn name_lower(&self, id: usize) -> Cow<'_, str> {
+        let name = self.name(id);
+        if !self.has_non_ascii(id) && !name.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Cow::Borrowed(name);
+        }
+        let mut lowered = String::with_capacity(name.len());
+        push_lowercase(&mut lowered, name);
+        Cow::Owned(lowered)
+    }
+
+    /// Appends the lowercased node name into `out`.
+    #[inline]
+    pub fn push_name_lower(&self, id: usize, out: &mut String) {
+        push_lowercase(out, self.name(id));
     }
 
     /// The exact name, which can differ from [`Self::name`] for names that
@@ -644,11 +679,11 @@ impl SearchIndex {
             if !text.is_empty() && !text.ends_with(['\\', '/']) {
                 text.push(std::path::MAIN_SEPARATOR);
             }
-            text.push_str(if lowercase {
-                self.name_lower(node as usize)
+            if lowercase {
+                push_lowercase(text, self.name(node as usize));
             } else {
-                self.name(node as usize)
-            });
+                text.push_str(self.name(node as usize));
+            }
         }
     }
 
@@ -907,7 +942,6 @@ impl SearchIndex {
             self.nodes.records.resize(self.len(), NONE);
         }
         let id = self.nodes.push(parent, name, meta, record) as usize;
-        self.push_lower(id);
         if let Some(record) = record {
             self.link_record(record, id as u32);
         }
@@ -919,32 +953,23 @@ impl SearchIndex {
         id
     }
 
-    fn push_lower(&mut self, id: usize) {
-        let start = self.lower.len();
-        push_lowercase(&mut self.lower, nodes_name(&self.nodes, id));
-        let length = truncate(&self.lower[start..], u16::MAX as usize).len();
-        self.lower.truncate(start + length);
-        if id == self.lower_at.len() {
-            self.lower_at.push(start as u32);
-            self.lower_len.push(length as u16);
-        } else {
-            self.lower_at[id] = start as u32;
-            self.lower_len[id] = length as u16;
-        }
-    }
-
     /// Replaces the metadata of a node. Returns whether it changed.
     pub fn set_meta(&mut self, id: usize, meta: Meta) -> bool {
         if self.meta(id) == meta {
             return false;
         }
         let nodes = &mut self.nodes;
-        let keep_dead = nodes.flags[id] & DEAD;
-        nodes.flags[id] = meta.flags() | keep_dead;
+        let keep = nodes.flags[id] & (DEAD | NON_ASCII);
+        let mut flags = meta.flags() | keep;
+        if nodes.omit_extra_meta {
+            flags &= !(HAS_CREATED | HAS_ATTRIBUTES);
+        } else {
+            nodes.created[id] = meta.created.unwrap_or(0);
+            nodes.attributes[id] = meta.attributes.unwrap_or(0);
+        }
+        nodes.flags[id] = flags;
         nodes.size[id] = meta.size.unwrap_or(0);
         nodes.modified[id] = meta.modified.unwrap_or(0);
-        nodes.created[id] = meta.created.unwrap_or(0);
-        nodes.attributes[id] = meta.attributes.unwrap_or(0);
         true
     }
 
@@ -971,8 +996,12 @@ impl SearchIndex {
         self.nodes.name_at[id] = self.nodes.names.len() as u32;
         self.nodes.name_len[id] = text.len() as u16;
         self.nodes.names.push_str(text);
+        if text.is_ascii() {
+            self.nodes.flags[id] &= !NON_ASCII;
+        } else {
+            self.nodes.flags[id] |= NON_ASCII;
+        }
         self.nodes.parent[id] = parent.encode();
-        self.push_lower(id);
         if let Some(children) = self.children.as_mut() {
             children.insert((parent.encode(), name_hash(name)), id as u32);
         }
@@ -1162,7 +1191,11 @@ impl SearchIndex {
             order.par_sort_unstable_by_key(|&id| ranks[id]);
         }
         let mut new_id = vec![NONE; self.len()];
-        let mut nodes = Nodes::with_capacity(order.len(), self.nodes.names.len());
+        let mut nodes = Nodes::with_capacity_options(
+            order.len(),
+            self.nodes.names.len(),
+            self.nodes.omit_extra_meta,
+        );
         for root in &self.nodes.roots {
             nodes.add_root(root.clone());
         }
@@ -1174,6 +1207,7 @@ impl SearchIndex {
             new_id[id] = nodes.push(parent, self.name_os(id), self.meta(id), self.record(id));
         }
         nodes.root_record = self.root_record;
+        nodes.shrink_to_fit();
         nodes
     }
 }
@@ -1183,6 +1217,11 @@ impl SearchIndex {
     /// Writes the live nodes in path order, so a loaded index has no
     /// removed slots and its ids follow the path order again.
     pub fn encode(&self, out: &mut Vec<u8>) {
+        let _ = self.encode_writer(out);
+    }
+
+    /// Streams the live nodes in path order into `out`.
+    pub fn encode_writer<W: Write>(&self, out: &mut W) -> io::Result<()> {
         let mut order = self.ids();
         if let Some(ranks) = self.path_ranks() {
             order.par_sort_unstable_by_key(|&id| ranks[id]);
@@ -1192,50 +1231,57 @@ impl SearchIndex {
             new_id[id] = position as u32;
         }
         let records = self.has_records();
-        put_u32(out, order.len() as u32);
-        put_u32(out, self.nodes.roots.len() as u32);
+        let no_extra = self.nodes.omit_extra_meta;
+        write_u32(out, order.len() as u32)?;
+        write_u32(out, self.nodes.roots.len() as u32)?;
         for root in &self.nodes.roots {
-            put_bytes(out, &native_bytes(root));
+            write_bytes(out, &native_bytes(root))?;
         }
-        out.push(u8::from(records));
+        let mode = u8::from(records) | if no_extra { ENCODE_NO_EXTRA_META } else { 0 };
+        out.write_all(&[mode])?;
         match self.root_record {
             Some((record, root)) => {
-                out.push(1);
-                put_u32(out, record);
-                put_u32(out, root);
+                out.write_all(&[1])?;
+                write_u32(out, record)?;
+                write_u32(out, root)?;
             }
-            None => out.push(0),
+            None => out.write_all(&[0])?,
         }
         let name_bytes: usize = order.iter().map(|&id| self.nodes.name_len[id] as usize).sum();
-        put_u32(out, name_bytes as u32);
+        write_u32(out, name_bytes as u32)?;
         for &id in &order {
-            out.extend_from_slice(self.name(id).as_bytes());
+            out.write_all(self.name(id).as_bytes())?;
         }
         let parent = |id: usize| match self.parent(id) {
             Parent::Root(root) => ROOT | root,
             Parent::Node(node) => new_id[node as usize],
         };
-        out.reserve(order.len() * 40);
         for &id in &order {
-            put_u32(out, parent(id));
+            write_u32(out, parent(id))?;
         }
         for &id in &order {
-            out.extend_from_slice(&self.nodes.name_len[id].to_le_bytes());
+            out.write_all(&self.nodes.name_len[id].to_le_bytes())?;
         }
-        for array in [&self.nodes.size, &self.nodes.modified, &self.nodes.created] {
+        for &id in &order {
+            out.write_all(&self.nodes.size[id].to_le_bytes())?;
+        }
+        for &id in &order {
+            out.write_all(&self.nodes.modified[id].to_le_bytes())?;
+        }
+        if !no_extra {
             for &id in &order {
-                out.extend_from_slice(&array[id].to_le_bytes());
+                out.write_all(&self.nodes.created[id].to_le_bytes())?;
+            }
+            for &id in &order {
+                write_u32(out, self.nodes.attributes[id])?;
             }
         }
         for &id in &order {
-            put_u32(out, self.nodes.attributes[id]);
-        }
-        for &id in &order {
-            out.push(self.nodes.flags[id] & !DEAD);
+            out.write_all(&[self.nodes.flags[id] & !(DEAD | NON_ASCII)])?;
         }
         if records {
             for &id in &order {
-                put_u32(out, self.nodes.records[id]);
+                write_u32(out, self.nodes.records[id])?;
             }
         }
         let exact: Vec<(u32, &OsString)> = self
@@ -1245,11 +1291,12 @@ impl SearchIndex {
             .filter(|(&id, _)| self.is_live(id as usize))
             .map(|(&id, name)| (new_id[id as usize], name))
             .collect();
-        put_u32(out, exact.len() as u32);
+        write_u32(out, exact.len() as u32)?;
         for (id, name) in exact {
-            put_u32(out, id);
-            put_bytes(out, &native_bytes(name));
+            write_u32(out, id)?;
+            write_bytes(out, &native_bytes(name))?;
         }
+        Ok(())
     }
 }
 
@@ -1257,68 +1304,56 @@ impl Nodes {
     /// Reads nodes written by [`SearchIndex::encode`]. Returns them and the
     /// number of bytes read. Nodes come out in path order.
     pub fn decode(bytes: &[u8]) -> anyhow::Result<(Self, usize)> {
+        let mut cursor = io::Cursor::new(bytes);
+        let nodes = Self::decode_reader(&mut cursor, bytes.len() as u64)?;
+        Ok((nodes, cursor.position() as usize))
+    }
+
+    /// Streams nodes written by [`SearchIndex::encode_writer`].
+    pub fn decode_reader<R: Read>(reader: &mut R, total_bytes: u64) -> anyhow::Result<Self> {
         use anyhow::{ensure, Context};
-        let mut reader = Reader { bytes, position: 0 };
-        let count = reader.u32()? as usize;
-        ensure!(count <= bytes.len() / 20, "damaged index");
-        let root_count = reader.u32()? as usize;
-        ensure!(root_count <= bytes.len(), "damaged index");
+        let count = read_u32(reader)? as usize;
+        ensure!((count as u64) <= total_bytes / 20, "damaged index");
+        let root_count = read_u32(reader)? as usize;
+        ensure!((root_count as u64) <= total_bytes, "damaged index");
         let mut nodes = Nodes::default();
         for _ in 0..root_count {
-            nodes.roots.push(from_native_bytes(reader.bytes()?)?);
+            nodes.roots.push(from_native_bytes(&read_bytes(reader, total_bytes)?)?);
         }
-        let records = reader.take(1)?[0] != 0;
-        if reader.take(1)?[0] != 0 {
-            let record = reader.u32()?;
-            let root = reader.u32()?;
+        let mode = read_u8(reader)?;
+        let records = mode & 1 != 0;
+        let no_extra = mode & ENCODE_NO_EXTRA_META != 0;
+        nodes.omit_extra_meta = no_extra;
+        if read_u8(reader)? != 0 {
+            let record = read_u32(reader)?;
+            let root = read_u32(reader)?;
             ensure!((root as usize) < root_count, "damaged index");
             nodes.root_record = Some((record, root));
         }
-        let name_bytes = reader.u32()? as usize;
-        nodes.names = String::from_utf8(reader.take(name_bytes)?.to_vec()).context("damaged index")?;
-        let u32s = |reader: &mut Reader| -> anyhow::Result<Vec<u32>> {
-            Ok(reader
-                .take(count * 4)?
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .copied()
-                .map(u32::from_le_bytes)
-                .collect())
-        };
-        let u64s = |reader: &mut Reader| -> anyhow::Result<Vec<u64>> {
-            Ok(reader
-                .take(count * 8)?
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .copied()
-                .map(u64::from_le_bytes)
-                .collect())
-        };
-        nodes.parent = u32s(&mut reader)?;
-        nodes.name_len = reader
-            .take(count * 2)?
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(u16::from_le_bytes)
-            .collect();
-        nodes.size = u64s(&mut reader)?;
-        nodes.modified = u64s(&mut reader)?;
-        nodes.created = u64s(&mut reader)?;
-        nodes.attributes = u32s(&mut reader)?;
-        nodes.flags = reader.take(count)?.to_vec();
-        if records {
-            nodes.records = u32s(&mut reader)?;
+        let name_bytes = read_u32(reader)? as usize;
+        ensure!((name_bytes as u64) <= total_bytes, "damaged index");
+        let mut name_buf = vec![0u8; name_bytes];
+        reader.read_exact(&mut name_buf).context("damaged index")?;
+        nodes.names = String::from_utf8(name_buf).context("damaged index")?;
+        nodes.parent = read_u32_vec(reader, count)?;
+        nodes.name_len = read_u16_vec(reader, count)?;
+        nodes.size = read_u64_vec(reader, count)?;
+        nodes.modified = read_u64_vec(reader, count)?;
+        if !no_extra {
+            nodes.created = read_u64_vec(reader, count)?;
+            nodes.attributes = read_u32_vec(reader, count)?;
         }
-        let exact_count = reader.u32()? as usize;
+        nodes.flags = vec![0u8; count];
+        reader.read_exact(&mut nodes.flags).context("damaged index")?;
+        if records {
+            nodes.records = read_u32_vec(reader, count)?;
+        }
+        let exact_count = read_u32(reader)? as usize;
         ensure!(exact_count <= count, "damaged index");
         for _ in 0..exact_count {
-            let id = reader.u32()?;
+            let id = read_u32(reader)?;
             ensure!((id as usize) < count, "damaged index");
-            nodes.exact.insert(id, from_native_bytes(reader.bytes()?)?);
+            nodes.exact.insert(id, from_native_bytes(&read_bytes(reader, total_bytes)?)?);
         }
         // Check every reference, so a damaged file cannot cause a panic later.
         let mut at = 0u32;
@@ -1329,6 +1364,12 @@ impl Nodes {
                 end <= nodes.names.len() && nodes.names.is_char_boundary(end),
                 "damaged index"
             );
+            if !nodes.names.as_bytes()[at as usize..end].is_ascii() {
+                nodes.flags[id] |= NON_ASCII;
+            }
+            if no_extra {
+                nodes.flags[id] &= !(HAS_CREATED | HAS_ATTRIBUTES);
+            }
             nodes.name_at.push(at);
             at = end as u32;
             let parent = nodes.parent[id];
@@ -1346,41 +1387,91 @@ impl Nodes {
                 && nodes.root_record.is_none_or(|(record, _)| record < limit),
             "damaged index"
         );
-        Ok((nodes, reader.position))
+        Ok(nodes)
     }
 }
 
-struct Reader<'a> {
-    bytes: &'a [u8],
-    position: usize,
+fn read_u8<R: Read>(reader: &mut R) -> anyhow::Result<u8> {
+    use anyhow::Context;
+    let mut b = [0u8; 1];
+    reader.read_exact(&mut b).context("damaged index")?;
+    Ok(b[0])
 }
 
-impl<'a> Reader<'a> {
-    fn take(&mut self, length: usize) -> anyhow::Result<&'a [u8]> {
-        let end = self.position.checked_add(length).filter(|&end| end <= self.bytes.len());
-        let end = end.ok_or_else(|| anyhow::anyhow!("damaged index"))?;
-        let slice = &self.bytes[self.position..end];
-        self.position = end;
-        Ok(slice)
-    }
-
-    fn u32(&mut self) -> anyhow::Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-
-    fn bytes(&mut self) -> anyhow::Result<&'a [u8]> {
-        let length = self.u32()? as usize;
-        self.take(length)
-    }
+fn read_u32<R: Read>(reader: &mut R) -> anyhow::Result<u32> {
+    use anyhow::Context;
+    let mut b = [0u8; 4];
+    reader.read_exact(&mut b).context("damaged index")?;
+    Ok(u32::from_le_bytes(b))
 }
 
-fn put_u32(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(&value.to_le_bytes());
+fn read_bytes<R: Read>(reader: &mut R, total_bytes: u64) -> anyhow::Result<Vec<u8>> {
+    use anyhow::{ensure, Context};
+    let length = read_u32(reader)? as usize;
+    ensure!((length as u64) <= total_bytes, "damaged index");
+    let mut buf = vec![0u8; length];
+    reader.read_exact(&mut buf).context("damaged index")?;
+    Ok(buf)
 }
 
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    put_u32(out, bytes.len() as u32);
-    out.extend_from_slice(bytes);
+fn read_u16_vec<R: Read>(reader: &mut R, count: usize) -> anyhow::Result<Vec<u16>> {
+    use anyhow::Context;
+    let mut out = Vec::with_capacity(count);
+    let mut buf = [0u8; 65536];
+    let mut rem = count;
+    while rem > 0 {
+        let take = rem.min(buf.len() / 2);
+        let slice = &mut buf[..take * 2];
+        reader.read_exact(slice).context("damaged index")?;
+        for chunk in slice.as_chunks::<2>().0 {
+            out.push(u16::from_le_bytes(*chunk));
+        }
+        rem -= take;
+    }
+    Ok(out)
+}
+
+fn read_u32_vec<R: Read>(reader: &mut R, count: usize) -> anyhow::Result<Vec<u32>> {
+    use anyhow::Context;
+    let mut out = Vec::with_capacity(count);
+    let mut buf = [0u8; 65536];
+    let mut rem = count;
+    while rem > 0 {
+        let take = rem.min(buf.len() / 4);
+        let slice = &mut buf[..take * 4];
+        reader.read_exact(slice).context("damaged index")?;
+        for chunk in slice.as_chunks::<4>().0 {
+            out.push(u32::from_le_bytes(*chunk));
+        }
+        rem -= take;
+    }
+    Ok(out)
+}
+
+fn read_u64_vec<R: Read>(reader: &mut R, count: usize) -> anyhow::Result<Vec<u64>> {
+    use anyhow::Context;
+    let mut out = Vec::with_capacity(count);
+    let mut buf = [0u8; 65536];
+    let mut rem = count;
+    while rem > 0 {
+        let take = rem.min(buf.len() / 8);
+        let slice = &mut buf[..take * 8];
+        reader.read_exact(slice).context("damaged index")?;
+        for chunk in slice.as_chunks::<8>().0 {
+            out.push(u64::from_le_bytes(*chunk));
+        }
+        rem -= take;
+    }
+    Ok(out)
+}
+
+fn write_u32<W: Write>(out: &mut W, value: u32) -> io::Result<()> {
+    out.write_all(&value.to_le_bytes())
+}
+
+fn write_bytes<W: Write>(out: &mut W, bytes: &[u8]) -> io::Result<()> {
+    write_u32(out, bytes.len() as u32)?;
+    out.write_all(bytes)
 }
 
 /// The path in UTF-16 (Windows) or raw bytes (other systems).
@@ -1572,5 +1663,45 @@ mod tests {
         assert!(index.nodes_of_record(30).is_empty());
         assert!(index.folder_of_record(20).is_none());
         assert_eq!(index.live_len(), 0);
+    }
+
+    #[test]
+    fn strip_extra_meta_and_non_ascii_tracking_stay_consistent() {
+        let mut entries = vec![
+            entry("/r/README.md", false, 12),
+            entry("/r/Отчёт.txt", false, 34),
+        ];
+        entries[0].created = Some(999);
+        let mut index = SearchIndex::new(entries, false);
+        index.strip_extra_meta();
+        let readme = index.find(Path::new("/r/README.md")).unwrap();
+        let report = index.find(Path::new("/r/Отчёт.txt")).unwrap();
+        assert!(!index.has_non_ascii(readme));
+        assert!(index.has_non_ascii(report));
+        assert_eq!(index.name_lower(readme), "readme.md");
+        assert_eq!(index.name_lower(report), "отчёт.txt");
+        assert_eq!(index.created(readme), None);
+        assert_eq!(index.attributes(readme), None);
+
+        // Mutations after stripping extra metadata keep invariants intact.
+        let parent = index.parent(readme);
+        index.rename(readme, parent, OsStr::new("Заметка.md"));
+        assert!(index.has_non_ascii(readme));
+        assert_eq!(index.name_lower(readme), "заметка.md");
+        assert!(index.set_meta(readme, Meta {
+            is_dir: false,
+            size: Some(77),
+            modified: Some(88),
+            created: Some(123),
+            attributes: Some(0x20),
+        }));
+        assert_eq!(index.size(readme), Some(77));
+        assert_eq!(index.created(readme), None);
+        assert_eq!(index.attributes(readme), None);
+
+        let compact = SearchIndex::from_nodes(index.compact(), true);
+        let note = (0..compact.len()).find(|&id| compact.name(id) == "Заметка.md").unwrap();
+        assert!(compact.has_non_ascii(note));
+        assert_eq!(compact.created(note), None);
     }
 }

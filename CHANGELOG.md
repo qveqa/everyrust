@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.4
+
+### Русский
+
+- Существенно снижено потребление памяти без потери скорости:
+  - Из `SearchIndex` удалён дублирующий буфер имён в нижнем регистре (`lower`, `lower_at`, `lower_len`); регистронезависимый поиск работает напрямую по `nodes.names` через `memchr`/`memchr2` + `eq_ignore_ascii_case` с флагом `NON_ASCII` и переиспользуемым буфером для не-ASCII имён.
+  - В GUI отключено хранение неиспользуемых `created` и `attributes` (`strip_extra_meta`), вызывается `Nodes::shrink_to_fit()`, а списки `hits` и `result_order` переведены на `u32` без дублирования при пустой строке поиска.
+  - Чтение и запись кэша (`cache::load`, `cache::save_index`) переведены на потоковый режим через 64 КиБ буфер без выделения полного файла в памяти.
+  - В GUI убран `mimalloc` для мгновенного возврата крупных буферов ОС и отключены встроенные `default_fonts` `eframe` в пользу системного `segoeui.ttf`.
+
+### English
+
+- Substantially reduced memory usage without sacrificing search speed:
+  - Removed the duplicate lowercase name store (`lower`, `lower_at`, `lower_len`) from `SearchIndex`; case-insensitive search now scans `nodes.names` directly via `memchr`/`memchr2` + `eq_ignore_ascii_case`, using a `NON_ASCII` flag and reusable scratch buffer for non-ASCII names.
+  - Dropped unused `created` and `attributes` arrays in the GUI (`strip_extra_meta`), called `Nodes::shrink_to_fit()`, and switched GUI `hits` and `result_order` to `u32` without cloning `result_order` on empty queries.
+  - Switched index cache load/save (`cache::load`, `cache::save_index`) to 64 KiB streaming I/O, avoiding full-file buffers in RAM.
+  - Removed `mimalloc` in the GUI so large freed buffers return immediately to Windows, and disabled `eframe` `default_fonts` in favor of system `segoeui.ttf`.
+
 ## 0.3.3
 
 ### Русский

@@ -207,7 +207,7 @@ where
             if layout.bitmap.is_some() { "used" } else { "missing" },
         );
     }
-    let pool_size = (rayon::current_num_threads() + readers * 2).clamp(4, 32);
+    let pool_size = (readers * 3).clamp(4, 12);
     let (to_parse, parse_queue) = std::sync::mpsc::sync_channel::<(usize, AlignedBuffer)>(pool_size / 2);
     let (recycle, recycled) = std::sync::mpsc::channel::<AlignedBuffer>();
     let recycled = std::sync::Mutex::new(recycled);
@@ -1120,6 +1120,7 @@ fn build_nodes(blocks: Vec<Block>, record_count: u64, per_block: u64, root: &Pat
             stack.push(children[folder as usize]);
         }
     }
+    nodes.shrink_to_fit();
     Ok(nodes)
 }
 

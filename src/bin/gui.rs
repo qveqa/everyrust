@@ -25,11 +25,6 @@ use everyrust::search::{self, Query, SearchIndex, SearchOptions, SortKey};
 use everyrust::usn::JournalState;
 use everyrust::timeutil;
 
-/// mimalloc is much faster than the system allocator for the millions of
-/// small strings an index holds, especially when threads allocate at once.
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 #[path = "gui/live.rs"]
 mod live;
 
@@ -97,8 +92,9 @@ enum Action {
 
 struct App {
     index: Option<SearchIndex>,
-    hits: Vec<usize>,
-    result_order: Vec<usize>,
+    hits: Vec<u32>,
+    hits_filtered: bool,
+    result_order: Vec<u32>,
     deleted_files: HashSet<PathBuf>,
     watch: Option<live::Watch>,
     live_warning: Option<String>,
@@ -146,7 +142,7 @@ enum ScanMessage {
 struct IndexedScan {
     index: SearchIndex,
     unreadable: usize,
-    order: Vec<usize>,
+    order: Vec<u32>,
     sort: (SortKey, bool),
     watch: Option<live::Watch>,
     warning: Option<String>,
@@ -164,6 +160,7 @@ impl App {
         let mut app = Self {
             index: None,
             hits: Vec::new(),
+            hits_filtered: false,
             result_order: Vec::new(),
             deleted_files: HashSet::new(),
             watch: None,
@@ -230,7 +227,8 @@ impl App {
                     return;
                 }
             }
-            if let Some(saved) = saved {
+            if let Some(mut saved) = saved {
+                saved.index.strip_extra_meta();
                 let scan = build_scan(saved.index, 0, sort, None, None, None, false);
                 if sender.send(ScanMessage::Saved(scan)).is_err() {
                     return;
@@ -246,25 +244,25 @@ impl App {
                 Some(_) => (None, None),
                 None => live::Watch::start(std::slice::from_ref(&root), ctx.clone()),
             };
-            let (index, stats) = match scan::scan_index(&root) {
+            let (mut index, stats) = match scan::scan_index(&root) {
                 Ok(result) => result,
                 Err(error) => {
                     let _ = sender.send(ScanMessage::Done(Err(format!("{error:#}"))));
                     return;
                 }
             };
+            index.strip_extra_meta();
             if drive.is_some() {
                 (watch, warning) = start_watch(&root, stats.journal, ctx);
             }
             let journal = stats.journal.filter(|_| watch.as_ref().is_some_and(live::Watch::is_journal));
-            let bytes = saved_file.as_ref().map(|(_, root)| everyrust::cache::encode(root, &index, journal));
+            if let Some((file, root)) = &saved_file {
+                // Stream the cache file straight to disk without a 40 MiB RAM buffer.
+                let _ = everyrust::cache::save_index(file, root, &index, journal);
+            }
             let scan = build_scan(index, stats.unreadable, sort, watch, warning, journal, false);
             if sender.send(ScanMessage::Done(Ok(scan))).is_ok() {
                 ctx.request_repaint();
-            }
-            if let (Some((file, _)), Some(bytes)) = (&saved_file, bytes) {
-                // The index works without the file; it only speeds up the next start.
-                let _ = everyrust::cache::save(file, &bytes);
             }
         }, ctx);
     }
@@ -282,7 +280,11 @@ impl App {
         self.saved_file = None;
         self.start_indexing(move |sort, _ctx, sender| {
             let result = efu::read_file_list(&path)
-                .map(|entries| build_scan(SearchIndex::new(entries, false), 0, sort, None, None, None, false))
+                .map(|entries| {
+                    let mut index = SearchIndex::new(entries, false);
+                    index.strip_extra_meta();
+                    build_scan(index, 0, sort, None, None, None, false)
+                })
                 .map_err(|error| format!("{error:#}"));
             let _ = sender.send(ScanMessage::Done(result));
         }, ctx);
@@ -343,13 +345,22 @@ impl App {
         }
     }
 
+    fn active_hits(&self) -> &[u32] {
+        if self.hits_filtered {
+            &self.hits
+        } else {
+            &self.result_order
+        }
+    }
+
     fn show_scan(&mut self, scan: IndexedScan) {
         let selected_path = self.selected_entry().map(|entry| entry.path);
         let selected_record = self
             .selected
-            .and_then(|row| self.hits.get(row))
-            .and_then(|&id| self.index.as_ref()?.record(id));
-        self.hits.clear();
+            .and_then(|row| self.active_hits().get(row))
+            .and_then(|&id| self.index.as_ref()?.record(id as usize));
+        self.hits = Vec::new();
+        self.hits_filtered = false;
         self.selected = None;
         self.date_labels.clear();
         // Freeing millions of entries takes a while; keep the UI responsive.
@@ -373,7 +384,8 @@ impl App {
                 None => None,
             };
             if let Some(id) = id {
-                self.selected = self.hits.iter().position(|&hit| hit == id);
+                let target = id as u32;
+                self.selected = self.active_hits().iter().position(|&hit| hit == target);
             }
         }
     }
@@ -431,7 +443,7 @@ impl App {
             return;
         }
         self.dirty = true;
-        let selected_id = self.selected.and_then(|row| self.hits.get(row)).copied();
+        let selected_id = self.selected.and_then(|row| self.active_hits().get(row)).copied();
         let Some(index) = self.index.as_mut() else {
             return;
         };
@@ -439,12 +451,13 @@ impl App {
         // index without them once they outweigh the live files.
         if index.dead_len() > 50_000 && index.dead_len() > index.live_len() {
             let nodes = index.compact();
-            let selected_path = selected_id.map(|id| index.path(id));
-            let selected_record = selected_id.and_then(|id| index.record(id));
+            let selected_path = selected_id.map(|id| index.path(id as usize));
+            let selected_record = selected_id.and_then(|id| index.record(id as usize));
             *index = SearchIndex::from_nodes(nodes, true);
-            self.result_order = index.ids();
-            search::sort_hits(index, &mut self.result_order, self.order_sort.0, self.order_sort.1);
-            self.hits.clear();
+            self.result_order = index.ids_u32();
+            search::sort_hits_u32(index, &mut self.result_order, self.order_sort.0, self.order_sort.1);
+            self.hits = Vec::new();
+            self.hits_filtered = false;
             self.selected = None;
             self.recompute();
             if let (Some(path), Some(index)) = (selected_path, self.index.as_mut()) {
@@ -453,18 +466,20 @@ impl App {
                     None => index.find(&path),
                 };
                 if let Some(id) = id {
-                    self.selected = self.hits.iter().position(|&hit| hit == id);
+                    let target = id as u32;
+                    self.selected = self.active_hits().iter().position(|&hit| hit == target);
                 }
             }
             return;
         }
         live::update_order(index, &mut self.result_order, self.order_sort, &applied);
         self.selected = None;
-        self.hits.clear();
+        self.hits = Vec::new();
+        self.hits_filtered = false;
         self.recompute();
         if let (Some(id), Some(index)) = (selected_id, &self.index) {
-            if index.is_live(id) {
-                self.selected = self.hits.iter().position(|&hit| hit == id);
+            if index.is_live(id as usize) {
+                self.selected = self.active_hits().iter().position(|&hit| hit == id);
             }
         }
     }
@@ -475,8 +490,7 @@ impl App {
             return;
         }
         if let (Some((file, root)), Some(index)) = (&self.saved_file, &self.index) {
-            let bytes = everyrust::cache::encode(root, index, self.journal);
-            if everyrust::cache::save(file, &bytes).is_ok() {
+            if everyrust::cache::save_index(file, root, index, self.journal).is_ok() {
                 self.dirty = false;
             }
         }
@@ -484,7 +498,8 @@ impl App {
 
     fn recompute(&mut self) {
         let Some(index) = &self.index else {
-            self.hits.clear();
+            self.hits = Vec::new();
+            self.hits_filtered = false;
             return;
         };
         let started = Instant::now();
@@ -503,28 +518,31 @@ impl App {
         let sort = (self.sort, self.descending);
         if self.order_sort != sort {
             // Rebuild from index order to keep ties stable as sort keys change.
-            self.result_order = index.ids();
-            search::sort_hits(index, &mut self.result_order, sort.0, sort.1);
+            self.result_order = index.ids_u32();
+            search::sort_hits_u32(index, &mut self.result_order, sort.0, sort.1);
             self.order_sort = sort;
         }
-        let selected_entry = self.selected.and_then(|row| self.hits.get(row)).copied();
+        let selected_entry = self.selected.and_then(|row| self.active_hits().get(row)).copied();
         if let Some(query) = &query {
-            self.hits = search::filter_ordered_indices(index, query, &self.result_order);
+            self.hits = search::filter_ordered_u32(index, query, &self.result_order);
+            self.hits_filtered = true;
         } else {
-            self.hits.clone_from(&self.result_order);
+            self.hits = Vec::new();
+            self.hits_filtered = false;
         }
         self.status_error = None;
         self.search_time = Some(started.elapsed());
         self.selected = selected_entry
-            .and_then(|entry| self.hits.iter().position(|&candidate| candidate == entry));
+            .and_then(|entry| self.active_hits().iter().position(|&candidate| candidate == entry));
     }
 
     fn move_selection(&mut self, delta: isize) {
-        if self.hits.is_empty() {
+        let len = self.active_hits().len();
+        if len == 0 {
             return;
         }
         let current = self.selected.unwrap_or(0) as isize;
-        let next = (current + delta).clamp(0, self.hits.len() as isize - 1) as usize;
+        let next = (current + delta).clamp(0, len as isize - 1) as usize;
         self.selected = Some(next);
         self.scroll_to_selection = true;
     }
@@ -532,7 +550,7 @@ impl App {
     fn selected_entry(&self) -> Option<Entry> {
         let index = self.index.as_ref()?;
         let position = self.selected?;
-        let entry_index = *self.hits.get(position)?;
+        let entry_index = *self.active_hits().get(position)? as usize;
         Some(index.entry(entry_index))
     }
 
@@ -650,7 +668,10 @@ impl App {
         if self.watch.as_ref().is_some_and(|watch| !watch.is_journal()) {
             self.deleted_files.insert(path.clone());
         }
-        let selected_id = self.selected.and_then(|row| self.hits.get(row)).copied();
+        let selected_id = self
+            .selected
+            .and_then(|row| self.active_hits().get(row))
+            .map(|&id| id as usize);
         if let (Some(index), Some(id)) = (self.index.as_mut(), selected_id) {
             let applied = everyrust::usn::Applied {
                 removed: index.remove(&[id]),
@@ -749,8 +770,8 @@ impl App {
                             use std::io::{BufWriter, Write};
                             let out = std::fs::File::create(&file)?;
                             let mut writer = BufWriter::new(out);
-                            for hit in &self.hits {
-                                writeln!(writer, "{}", index.path(*hit).display())?;
+                            for &hit in self.active_hits() {
+                                writeln!(writer, "{}", index.path(hit as usize).display())?;
                             }
                             writer.flush()
                         };
@@ -850,7 +871,7 @@ impl eframe::App for App {
             )
             .show(root_ui, |ui| {
                 ui.horizontal(|ui| {
-                    let count = self.hits.len();
+                    let count = self.active_hits().len();
                     ui.label(
                         RichText::new(format!(
                             "{} item{}",
@@ -923,6 +944,11 @@ impl eframe::App for App {
                     let width = ui
                         .available_width()
                         .max(self.column_widths.iter().sum());
+                    let active_hits = if self.hits_filtered {
+                        &self.hits
+                    } else {
+                        &self.result_order
+                    };
                     egui::ScrollArea::horizontal()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
@@ -930,7 +956,7 @@ impl eframe::App for App {
                             draw_table(
                                 ui,
                                 index,
-                                &self.hits,
+                                active_hits,
                                 selected,
                                 sort,
                                 descending,
@@ -1082,7 +1108,7 @@ impl Palette {
 fn draw_table(
     ui: &mut egui::Ui,
     index: &SearchIndex,
-    hits: &[usize],
+    hits: &[u32],
     selected: Option<usize>,
     sort: SortKey,
     descending: bool,
@@ -1280,7 +1306,8 @@ fn draw_table(
             ui.scope_builder(egui::UiBuilder::new().max_rect(visible_rect), |ui| {
                 ui.skip_ahead_auto_ids(range.start);
                 for row in range {
-                    let entry = index.entry(hits[row]);
+                    let hit_id = hits[row] as usize;
+                    let entry = index.entry(hit_id);
                     let (rect, _) = ui.allocate_exact_size(
                         Vec2::new(ui.available_width(), ROW_STRIDE),
                         Sense::hover(),
@@ -1620,7 +1647,7 @@ fn local_datetime(filetime: u64) -> String {
 
 /// Builds the initial result order for a loaded index.
 fn build_scan(
-    index: SearchIndex,
+    mut index: SearchIndex,
     unreadable: usize,
     sort: (SortKey, bool),
     watch: Option<live::Watch>,
@@ -1628,8 +1655,9 @@ fn build_scan(
     journal: Option<JournalState>,
     dirty: bool,
 ) -> IndexedScan {
-    let mut order = index.ids();
-    search::sort_hits(&index, &mut order, sort.0, sort.1);
+    index.strip_extra_meta();
+    let mut order = index.ids_u32();
+    search::sort_hits_u32(&index, &mut order, sort.0, sort.1);
     IndexedScan {
         index,
         unreadable,
@@ -2001,9 +2029,16 @@ fn load_fonts(ctx: &egui::Context) {
             fonts
                 .font_data
                 .insert("ui".to_owned(), font.into());
-            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                family.insert(0, "ui".to_owned());
-            }
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "ui".to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push("ui".to_owned());
             break;
         }
     }
