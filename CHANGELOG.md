@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.6
+
+### Русский
+
+- В GUI исправлено вертикальное выравнивание текста и мигающего курсора в строке поиска (`Align2::LEFT_CENTER`, симметричные отступы).
+- Установщик `everyrust-installer` переведён на английский язык и оформлен в классическом угловатом бело-синем стиле (`CornerRadius::ZERO`, острые углы окна на Windows 11, плавный hover/press-эффект у кнопок).
+- Обновлены `README.md`, `README.en.md` и скриншот главного окна `assets/everyrust-window.png`.
+
+### English
+
+- In the GUI, vertically centered text and the blinking caret inside the search box (`Align2::LEFT_CENTER` with symmetric padding).
+- Rewrote `everyrust-installer` in English with a classic sharp-cornered white-and-blue style (`CornerRadius::ZERO`, sharp Windows 11 window corners, and smooth animated button hover/press feedback).
+- Updated `README.md`, `README.en.md`, and the main window screenshot `assets/everyrust-window.png`.
+
 ## 0.3.5
 
 ### Русский

@@ -30,12 +30,17 @@ mod windows {
     const VERSION: &str = env!("CARGO_PKG_VERSION");
 
     const ACCENT: egui::Color32 = egui::Color32::from_rgb(0, 103, 192);
-    const ACCENT_HOVER: egui::Color32 = egui::Color32::from_rgb(20, 120, 208);
-    const BG_BODY: egui::Color32 = egui::Color32::from_rgb(244, 245, 247);
-    const BG_FOOTER: egui::Color32 = egui::Color32::from_rgb(237, 239, 242);
-    const BORDER: egui::Color32 = egui::Color32::from_rgb(220, 223, 228);
-    const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(24, 26, 31);
-    const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(102, 108, 118);
+    const ACCENT_HOVER: egui::Color32 = egui::Color32::from_rgb(16, 126, 224);
+    const ACCENT_ACTIVE: egui::Color32 = egui::Color32::from_rgb(0, 78, 148);
+    const ACCENT_BORDER: egui::Color32 = egui::Color32::from_rgb(0, 84, 158);
+    const BG_BODY: egui::Color32 = egui::Color32::from_rgb(243, 245, 248);
+    const BG_FOOTER: egui::Color32 = egui::Color32::from_rgb(234, 238, 242);
+    const BORDER: egui::Color32 = egui::Color32::from_rgb(208, 215, 222);
+    const BTN_BORDER: egui::Color32 = egui::Color32::from_rgb(190, 198, 208);
+    const BTN_HOVER_FILL: egui::Color32 = egui::Color32::from_rgb(236, 244, 253);
+    const BTN_ACTIVE_FILL: egui::Color32 = egui::Color32::from_rgb(218, 234, 250);
+    const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(20, 24, 31);
+    const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(92, 100, 112);
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SettingsStorage {
@@ -78,21 +83,21 @@ mod windows {
                 perform_install(&default_install_dir(), true, true, true)
             };
             if let Err(error) = result {
-                show_error(&format!("Ошибка:\n\n{error:#}"));
+                show_error(&format!("Setup failed:\n\n{error:#}"));
                 std::process::exit(1);
             }
             return Ok(());
         }
 
         let title = if uninstall {
-            format!("Удаление {APP_NAME} {VERSION}")
+            format!("Uninstall {APP_NAME} {VERSION}")
         } else {
-            format!("Установка {APP_NAME} {VERSION}")
+            format!("{APP_NAME} {VERSION} Setup")
         };
         let options = eframe::NativeOptions {
             run_and_return: false,
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([520.0, 410.0])
+                .with_inner_size([520.0, 404.0])
                 .with_resizable(false)
                 .with_maximize_button(false)
                 .with_icon(app_icon())
@@ -152,7 +157,7 @@ mod windows {
         }
         #[cfg(not(has_embedded_payload))]
         {
-            11
+            10
         }
     }
 
@@ -171,7 +176,8 @@ mod windows {
     impl InstallerApp {
         fn new(cc: &eframe::CreationContext<'_>, uninstall: bool) -> Self {
             load_fonts(&cc.egui_ctx);
-            apply_modern_light_theme(&cc.egui_ctx);
+            apply_classic_theme(&cc.egui_ctx);
+            disable_window_rounding();
             let dir = if uninstall {
                 installed_dir_from_registry().unwrap_or_else(default_install_dir)
             } else {
@@ -194,33 +200,33 @@ mod windows {
         fn header_info(&self) -> (&'static str, &'static str, f32) {
             match self.step {
                 Step::Location => (
-                    "Место установки",
-                    "Выберите каталог, в который будет установлен EveryRust",
+                    "Installation Location",
+                    "Choose the folder where EveryRust will be installed.",
                     0.25,
                 ),
                 Step::Storage => (
-                    "Параметры установки",
-                    "Выберите расположение настроек и кэша индекса",
+                    "Data & Settings Storage",
+                    "Choose where EveryRust stores settings and the index cache.",
                     0.50,
                 ),
                 Step::Options => (
-                    "Ярлыки и запуск",
-                    "Настройте ярлыки Windows и автозапуск при входе в систему",
+                    "Shortcuts & Startup",
+                    "Configure Windows shortcuts and launch behavior.",
                     0.75,
                 ),
                 Step::Done => (
-                    "Установка завершена",
-                    "EveryRust успешно установлен и готов к использованию",
+                    "Installation Complete",
+                    "EveryRust has been installed on your computer.",
                     1.0,
                 ),
                 Step::Uninstall => (
-                    "Удаление EveryRust",
-                    "Удаление программы, ярлыков и записи автозапуска",
+                    "Uninstall EveryRust",
+                    "Remove EveryRust, shortcuts, and startup entries.",
                     0.50,
                 ),
                 Step::UninstallDone => (
-                    "Удаление завершено",
-                    "EveryRust полностью удалён с этого компьютера",
+                    "Uninstall Complete",
+                    "EveryRust has been completely removed from your computer.",
                     1.0,
                 ),
             }
@@ -229,7 +235,7 @@ mod windows {
         fn install_now(&mut self) {
             let dir = PathBuf::from(self.install_dir.trim());
             if dir.as_os_str().is_empty() {
-                self.error = Some("Укажите папку установки.".to_owned());
+                self.error = Some("Please enter an installation folder.".to_owned());
                 return;
             }
             match perform_install(
@@ -267,7 +273,7 @@ mod windows {
             let ctx = root_ui.ctx().clone();
             let (title, subtitle, progress) = self.header_info();
 
-            // Clean white header banner with bottom progress line.
+            // Classic white header banner with sharp bottom divider and blue progress bar.
             let header_resp = egui::Panel::top("installer_header")
                 .frame(
                     egui::Frame::new()
@@ -315,12 +321,12 @@ mod windows {
                 ACCENT,
             );
 
-            // Bottom footer with subtle version and crisp action buttons.
+            // Classic footer bar with sharp buttons and lively hover feedback.
             let footer_resp = egui::Panel::bottom("installer_footer")
                 .frame(
                     egui::Frame::new()
                         .fill(BG_FOOTER)
-                        .inner_margin(egui::Margin::symmetric(22, 13)),
+                        .inner_margin(egui::Margin::symmetric(22, 12)),
                 )
                 .show(root_ui, |ui| {
                     ui.horizontal(|ui| {
@@ -331,44 +337,44 @@ mod windows {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            let btn_size = egui::vec2(98.0, 28.0);
+                            let btn_size = egui::vec2(96.0, 28.0);
                             match self.step {
                                 Step::Location => {
-                                    if ui.add_sized(btn_size, secondary_button("Отмена")).clicked() {
+                                    if action_button(ui, "Cancel", false, btn_size).clicked() {
                                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                     }
-                                    if ui.add_sized(btn_size, primary_button("Далее")).clicked() {
+                                    if action_button(ui, "Next >", true, btn_size).clicked() {
                                         self.error = None;
                                         self.step = Step::Storage;
                                     }
                                 }
                                 Step::Storage => {
-                                    if ui.add_sized(btn_size, secondary_button("Отмена")).clicked() {
+                                    if action_button(ui, "Cancel", false, btn_size).clicked() {
                                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                     }
-                                    if ui.add_sized(btn_size, primary_button("Далее")).clicked() {
+                                    if action_button(ui, "Next >", true, btn_size).clicked() {
                                         self.error = None;
                                         self.step = Step::Options;
                                     }
-                                    if ui.add_sized(btn_size, secondary_button("Назад")).clicked() {
+                                    if action_button(ui, "< Back", false, btn_size).clicked() {
                                         self.error = None;
                                         self.step = Step::Location;
                                     }
                                 }
                                 Step::Options => {
-                                    if ui.add_sized(btn_size, secondary_button("Отмена")).clicked() {
+                                    if action_button(ui, "Cancel", false, btn_size).clicked() {
                                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                     }
-                                    if ui.add_sized(btn_size, primary_button("Установить")).clicked() {
+                                    if action_button(ui, "Install", true, btn_size).clicked() {
                                         self.install_now();
                                     }
-                                    if ui.add_sized(btn_size, secondary_button("Назад")).clicked() {
+                                    if action_button(ui, "< Back", false, btn_size).clicked() {
                                         self.error = None;
                                         self.step = Step::Storage;
                                     }
                                 }
                                 Step::Done => {
-                                    if ui.add_sized(btn_size, primary_button("Готово")).clicked() {
+                                    if action_button(ui, "Finish", true, btn_size).clicked() {
                                         if self.launch_after {
                                             let exe = PathBuf::from(self.install_dir.trim())
                                                 .join("everyrust-gui.exe");
@@ -378,15 +384,15 @@ mod windows {
                                     }
                                 }
                                 Step::Uninstall => {
-                                    if ui.add_sized(btn_size, secondary_button("Отмена")).clicked() {
+                                    if action_button(ui, "Cancel", false, btn_size).clicked() {
                                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                     }
-                                    if ui.add_sized(btn_size, primary_button("Удалить")).clicked() {
+                                    if action_button(ui, "Uninstall", true, btn_size).clicked() {
                                         self.uninstall_now();
                                     }
                                 }
                                 Step::UninstallDone => {
-                                    if ui.add_sized(btn_size, primary_button("Готово")).clicked() {
+                                    if action_button(ui, "Finish", true, btn_size).clicked() {
                                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                     }
                                 }
@@ -401,19 +407,19 @@ mod windows {
                 egui::Stroke::new(1.0, BORDER),
             );
 
-            // Main content area.
+            // Sharp white panels on light gray body.
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
                         .fill(BG_BODY)
-                        .inner_margin(egui::Margin::symmetric(22, 20)),
+                        .inner_margin(egui::Margin::symmetric(22, 18)),
                 )
                 .show(root_ui, |ui| {
                     match self.step {
                         Step::Location => {
-                            card(ui, |ui| {
+                            sharp_panel(ui, |ui| {
                                 ui.label(
-                                    egui::RichText::new("Папка установки")
+                                    egui::RichText::new("Destination Folder")
                                         .size(12.5)
                                         .strong()
                                         .color(TEXT_PRIMARY),
@@ -429,9 +435,13 @@ mod windows {
                                             .align(egui::Align2::LEFT_CENTER)
                                             .margin(egui::Margin::symmetric(8, 5)),
                                     );
-                                    if ui
-                                        .add_sized([browse_w, 28.0], secondary_button("Обзор..."))
-                                        .clicked()
+                                    if action_button(
+                                        ui,
+                                        "Browse...",
+                                        false,
+                                        egui::vec2(browse_w, 28.0),
+                                    )
+                                    .clicked()
                                     {
                                         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                                             let chosen = if folder
@@ -447,11 +457,11 @@ mod windows {
                                     }
                                 });
                             });
-                            ui.add_space(12.0);
-                            card(ui, |ui| {
+                            ui.add_space(10.0);
+                            sharp_panel(ui, |ui| {
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "Исполняемый файл: {}\\everyrust-gui.exe",
+                                        "Target executable: {}\\everyrust-gui.exe",
                                         self.install_dir.trim()
                                     ))
                                     .size(11.5)
@@ -459,7 +469,7 @@ mod windows {
                                 );
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "Требуется места на диске: не менее {} МБ",
+                                        "Space required: at least {} MB",
                                         required_mb()
                                     ))
                                     .size(11.5)
@@ -468,9 +478,9 @@ mod windows {
                             });
                         }
                         Step::Storage => {
-                            card(ui, |ui| {
+                            sharp_panel(ui, |ui| {
                                 ui.label(
-                                    egui::RichText::new("Хранение настроек и данных")
+                                    egui::RichText::new("Settings & Index Cache Location")
                                         .size(12.5)
                                         .strong()
                                         .color(TEXT_PRIMARY),
@@ -479,12 +489,12 @@ mod windows {
                                 ui.radio_value(
                                     &mut self.storage,
                                     SettingsStorage::AppData,
-                                    "%LOCALAPPDATA%\\EveryRust (рекомендуется)",
+                                    "%LOCALAPPDATA%\\EveryRust (Recommended)",
                                 );
                                 ui.indent("appdata_hint", |ui| {
                                     ui.label(
                                         egui::RichText::new(
-                                            "Кэш индекса хранится в профиле текущего пользователя Windows.",
+                                            "Store the index cache in the current Windows user profile.",
                                         )
                                         .size(11.0)
                                         .color(TEXT_MUTED),
@@ -494,12 +504,12 @@ mod windows {
                                 ui.radio_value(
                                     &mut self.storage,
                                     SettingsStorage::InstallDir,
-                                    "Папка установки",
+                                    "Installation folder",
                                 );
                                 ui.indent("portable_hint", |ui| {
                                     ui.label(
                                         egui::RichText::new(
-                                            "Хранение данных рядом с программой в каталоге установки.",
+                                            "Keep application data alongside the executable.",
                                         )
                                         .size(11.0)
                                         .color(TEXT_MUTED),
@@ -508,24 +518,30 @@ mod windows {
                             });
                         }
                         Step::Options => {
-                            card(ui, |ui| {
+                            sharp_panel(ui, |ui| {
                                 ui.label(
-                                    egui::RichText::new("Выберите нужные параметры")
+                                    egui::RichText::new("Select Install Options")
                                         .size(12.5)
                                         .strong()
                                         .color(TEXT_PRIMARY),
                                 );
                                 ui.add_space(8.0);
                                 ui.spacing_mut().item_spacing.y = 8.0;
-                                ui.checkbox(&mut self.autostart, "Запускать при загрузке системы");
-                                ui.checkbox(&mut self.start_menu_shortcut, "Создать ярлык в меню «Пуск»");
-                                ui.checkbox(&mut self.desktop_shortcut, "Создать ярлык на рабочем столе");
+                                ui.checkbox(&mut self.autostart, "Start EveryRust on system startup");
+                                ui.checkbox(
+                                    &mut self.start_menu_shortcut,
+                                    "Create Start Menu shortcut",
+                                );
+                                ui.checkbox(
+                                    &mut self.desktop_shortcut,
+                                    "Create Desktop shortcut",
+                                );
                             });
-                            ui.add_space(12.0);
-                            card(ui, |ui| {
+                            ui.add_space(10.0);
+                            sharp_panel(ui, |ui| {
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "Меню «Пуск»: {}",
+                                        "Start Menu: {}",
                                         start_menu_shortcut_path().display()
                                     ))
                                     .size(11.0)
@@ -533,7 +549,7 @@ mod windows {
                                 );
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "Рабочий стол: {}",
+                                        "Desktop: {}",
                                         desktop_shortcut_path().display()
                                     ))
                                     .size(11.0)
@@ -542,19 +558,19 @@ mod windows {
                             });
                         }
                         Step::Done => {
-                            card(ui, |ui| {
+                            sharp_panel(ui, |ui| {
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "{APP_NAME} {VERSION} успешно установлен"
+                                        "{APP_NAME} {VERSION} is ready to use"
                                     ))
                                     .size(13.5)
                                     .strong()
-                                    .color(egui::Color32::from_rgb(20, 120, 60)),
+                                    .color(ACCENT),
                                 );
                                 ui.add_space(6.0);
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "Папка установки: {}",
+                                        "Installed folder: {}",
                                         self.install_dir.trim()
                                     ))
                                     .size(12.0)
@@ -562,20 +578,20 @@ mod windows {
                                 );
                                 ui.label(
                                     egui::RichText::new(
-                                        "Для удаления используйте «Установка и удаление программ» или uninstall.exe.",
+                                        "You can uninstall anytime via Windows Apps & Features or uninstall.exe.",
                                     )
                                     .size(11.0)
                                     .color(TEXT_MUTED),
                                 );
                             });
                             ui.add_space(12.0);
-                            ui.checkbox(&mut self.launch_after, "Запустить EveryRust сейчас");
+                            ui.checkbox(&mut self.launch_after, "Run EveryRust now");
                         }
                         Step::Uninstall => {
-                            card(ui, |ui| {
+                            sharp_panel(ui, |ui| {
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "Удалить {APP_NAME} с компьютера?"
+                                        "Remove {APP_NAME} from this computer?"
                                     ))
                                     .size(13.0)
                                     .strong()
@@ -584,7 +600,7 @@ mod windows {
                                 ui.add_space(6.0);
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "Папка: {}",
+                                        "Folder: {}",
                                         self.install_dir.trim()
                                     ))
                                     .size(12.0)
@@ -592,7 +608,7 @@ mod windows {
                                 );
                                 ui.label(
                                     egui::RichText::new(
-                                        "Будут удалены исполняемый файл, ярлыки в меню «Пуск» и на рабочем столе, а также автозапуск.",
+                                        "This removes the executable, Start Menu and Desktop shortcuts, and startup registration.",
                                     )
                                     .size(11.5)
                                     .color(TEXT_MUTED),
@@ -600,12 +616,14 @@ mod windows {
                             });
                         }
                         Step::UninstallDone => {
-                            card(ui, |ui| {
+                            sharp_panel(ui, |ui| {
                                 ui.label(
-                                    egui::RichText::new(format!("{APP_NAME} успешно удалён."))
-                                        .size(13.0)
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
+                                    egui::RichText::new(format!(
+                                        "{APP_NAME} was successfully uninstalled."
+                                    ))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(ACCENT),
                                 );
                             });
                         }
@@ -615,15 +633,15 @@ mod windows {
                         ui.add_space(10.0);
                         egui::Frame::new()
                             .fill(egui::Color32::from_rgb(254, 242, 242))
-                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(248, 180, 180)))
-                            .corner_radius(4.0)
+                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(220, 120, 120)))
+                            .corner_radius(egui::CornerRadius::ZERO)
                             .inner_margin(egui::Margin::symmetric(12, 8))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 ui.label(
                                     egui::RichText::new(error)
                                         .size(11.5)
-                                        .color(egui::Color32::from_rgb(180, 35, 35)),
+                                        .color(egui::Color32::from_rgb(175, 30, 30)),
                                 );
                             });
                     }
@@ -631,11 +649,11 @@ mod windows {
         }
     }
 
-    fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    fn sharp_panel(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
         egui::Frame::new()
             .fill(egui::Color32::WHITE)
             .stroke(egui::Stroke::new(1.0, BORDER))
-            .corner_radius(4.0)
+            .corner_radius(egui::CornerRadius::ZERO)
             .inner_margin(egui::Margin::symmetric(14, 12))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -644,18 +662,84 @@ mod windows {
             });
     }
 
-    fn primary_button(label: &str) -> egui::Button<'_> {
-        egui::Button::new(egui::RichText::new(label).color(egui::Color32::WHITE).size(12.5))
-            .fill(ACCENT)
-            .stroke(egui::Stroke::new(1.0, ACCENT))
-            .corner_radius(4.0)
+    /// Sharp-cornered classic white/blue button with smooth animated hover/press feedback.
+    fn action_button(
+        ui: &mut egui::Ui,
+        label: &str,
+        primary: bool,
+        size: egui::Vec2,
+    ) -> egui::Response {
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let hover_t = ui.ctx().animate_bool(
+            response.id.with("hover"),
+            response.hovered() && !response.is_pointer_button_down_on(),
+        );
+        let active = response.is_pointer_button_down_on();
+        let (fill, stroke_color, text_color) = if primary {
+            let fill = if active {
+                ACCENT_ACTIVE
+            } else {
+                lerp_color(ACCENT, ACCENT_HOVER, hover_t)
+            };
+            let stroke = if active || hover_t > 0.05 {
+                ACCENT_BORDER
+            } else {
+                ACCENT
+            };
+            (fill, stroke, egui::Color32::WHITE)
+        } else {
+            let fill = if active {
+                BTN_ACTIVE_FILL
+            } else {
+                lerp_color(egui::Color32::WHITE, BTN_HOVER_FILL, hover_t)
+            };
+            let stroke = if active || hover_t > 0.05 {
+                lerp_color(BTN_BORDER, ACCENT, hover_t.max(if active { 1.0 } else { 0.0 }))
+            } else {
+                BTN_BORDER
+            };
+            let text = if active {
+                ACCENT_ACTIVE
+            } else {
+                lerp_color(TEXT_PRIMARY, ACCENT_BORDER, hover_t)
+            };
+            (fill, stroke, text)
+        };
+
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter();
+            painter.rect_filled(rect, 0.0, fill);
+            painter.rect_stroke(
+                rect,
+                0.0,
+                egui::Stroke::new(1.0, stroke_color),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(12.5),
+                text_color,
+            );
+        }
+        response
     }
 
-    fn secondary_button(label: &str) -> egui::Button<'_> {
-        egui::Button::new(egui::RichText::new(label).color(TEXT_PRIMARY).size(12.5))
-            .fill(egui::Color32::WHITE)
-            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(200, 204, 210)))
-            .corner_radius(4.0)
+    fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+        let t = t.clamp(0.0, 1.0);
+        let mix = |x: u8, y: u8| -> u8 {
+            (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8
+        };
+        egui::Color32::from_rgba_unmultiplied(
+            mix(a.r(), b.r()),
+            mix(a.g(), b.g()),
+            mix(a.b(), b.b()),
+            mix(a.a(), b.a()),
+        )
     }
 
     fn perform_install(
@@ -666,17 +750,17 @@ mod windows {
     ) -> Result<()> {
         let bytes = payload_bytes()?;
         std::fs::create_dir_all(dir)
-            .with_context(|| format!("не удалось создать папку {}", dir.display()))?;
+            .with_context(|| format!("failed to create directory {}", dir.display()))?;
 
         let exe_path = dir.join("everyrust-gui.exe");
         let tmp_path = dir.join("everyrust-gui.exe.tmp");
         std::fs::write(&tmp_path, bytes)
-            .with_context(|| format!("не удалось записать {}", tmp_path.display()))?;
+            .with_context(|| format!("failed to write {}", tmp_path.display()))?;
         if let Err(error) = std::fs::rename(&tmp_path, &exe_path) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(error).with_context(|| {
                 format!(
-                    "не удалось обновить {} (закройте {APP_NAME}, если он запущен, и повторите)",
+                    "failed to update {} (close {APP_NAME} if running and retry)",
                     exe_path.display()
                 )
             });
@@ -694,20 +778,20 @@ mod windows {
             let lnk = start_menu_shortcut_path();
             if let Some(parent) = lnk.parent() {
                 std::fs::create_dir_all(parent)
-                    .with_context(|| format!("не удалось создать {}", parent.display()))?;
+                    .with_context(|| format!("failed to create {}", parent.display()))?;
             }
             create_shortcut(&lnk, &exe_path, dir, "Fast local file search for Windows")
-                .with_context(|| format!("не удалось создать ярлык {}", lnk.display()))?;
+                .with_context(|| format!("failed to create shortcut {}", lnk.display()))?;
         }
 
         if desktop_shortcut {
             let lnk = desktop_shortcut_path();
             if let Some(parent) = lnk.parent() {
                 std::fs::create_dir_all(parent)
-                    .with_context(|| format!("не удалось создать {}", parent.display()))?;
+                    .with_context(|| format!("failed to create {}", parent.display()))?;
             }
             create_shortcut(&lnk, &exe_path, dir, "Fast local file search for Windows")
-                .with_context(|| format!("не удалось создать ярлык {}", lnk.display()))?;
+                .with_context(|| format!("failed to create shortcut {}", lnk.display()))?;
         }
 
         set_autostart(autostart, &exe_path)?;
@@ -730,7 +814,7 @@ mod windows {
         let exe_path = dir.join("everyrust-gui.exe");
         if exe_path.exists() {
             std::fs::remove_file(&exe_path).with_context(|| {
-                format!("не удалось удалить {} (закройте {APP_NAME})", exe_path.display())
+                format!("failed to delete {} (close {APP_NAME} first)", exe_path.display())
             })?;
         }
 
@@ -847,6 +931,7 @@ mod windows {
                     (wide.len() * 2) as u32,
                 )
             };
+            // SAFETY: `hkey` was opened above.
             unsafe { RegCloseKey(hkey) };
             anyhow::ensure!(rc == 0, "RegSetValueExW(Run) failed: {rc}");
         } else {
@@ -953,6 +1038,7 @@ mod windows {
                 &mut bytes,
             )
         };
+        // SAFETY: `hkey` was opened above.
         unsafe { RegCloseKey(hkey) };
         if rc != 0 || kind != REG_SZ {
             return None;
@@ -969,7 +1055,55 @@ mod windows {
         Ok(())
     }
 
-    // ----- Theme, fonts, and icon -----
+    // ----- Theme, fonts, window corners, and icon -----
+
+    fn disable_window_rounding() {
+        const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+        const DWMWCP_DONOTROUND: u32 = 1;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThreadId() -> u32;
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn EnumThreadWindows(
+                thread_id: u32,
+                callback: extern "system" fn(isize, isize) -> i32,
+                lparam: isize,
+            ) -> i32;
+        }
+        #[link(name = "dwmapi")]
+        extern "system" {
+            fn DwmSetWindowAttribute(
+                hwnd: isize,
+                attribute: u32,
+                value: *const c_void,
+                size: u32,
+            ) -> i32;
+        }
+
+        extern "system" fn set_sharp(hwnd: isize, _lparam: isize) -> i32 {
+            let preference = DWMWCP_DONOTROUND;
+            // SAFETY: `hwnd` is a valid window handle from `EnumThreadWindows`, and `preference`
+            // is a 4-byte `u32` matching `DWMWA_WINDOW_CORNER_PREFERENCE`.
+            unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&raw const preference).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+            1
+        }
+
+        // SAFETY: `GetCurrentThreadId` and `EnumThreadWindows` with a static callback are
+        // standard Win32 calls; Windows 10/unsupported windows ignore attribute 33 cleanly.
+        unsafe {
+            EnumThreadWindows(GetCurrentThreadId(), set_sharp, 0);
+        }
+    }
 
     fn app_icon() -> egui::IconData {
         let image = image::load_from_memory_with_format(
@@ -1025,7 +1159,7 @@ mod windows {
         ctx.set_fonts(fonts);
     }
 
-    fn apply_modern_light_theme(ctx: &egui::Context) {
+    fn apply_classic_theme(ctx: &egui::Context) {
         let mut style = (*ctx.style_of(egui::Theme::Light)).clone();
         let mut visuals = egui::Visuals::light();
         visuals.panel_fill = BG_BODY;
@@ -1033,17 +1167,18 @@ mod windows {
         visuals.extreme_bg_color = egui::Color32::WHITE;
         visuals.widgets.inactive.bg_fill = egui::Color32::WHITE;
         visuals.widgets.inactive.weak_bg_fill = egui::Color32::WHITE;
-        visuals.widgets.inactive.bg_stroke =
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(200, 204, 210));
-        visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(240, 245, 250);
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT_HOVER);
-        visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(224, 236, 248);
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, BTN_BORDER);
+        visuals.widgets.hovered.weak_bg_fill = BTN_HOVER_FILL;
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT);
+        visuals.widgets.active.weak_bg_fill = BTN_ACTIVE_FILL;
+        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, ACCENT_ACTIVE);
         visuals.selection.bg_fill = ACCENT;
         visuals.selection.stroke = egui::Stroke::new(1.0, ACCENT);
         style.visuals = visuals;
         style.spacing.scroll.fade.strength = 0.0;
         style.spacing.scroll.fade.size = 0.0;
         style.visuals.window_corner_radius = egui::CornerRadius::ZERO;
+        style.visuals.menu_corner_radius = egui::CornerRadius::ZERO;
         for widget in [
             &mut style.visuals.widgets.noninteractive,
             &mut style.visuals.widgets.inactive,
@@ -1051,7 +1186,7 @@ mod windows {
             &mut style.visuals.widgets.active,
             &mut style.visuals.widgets.open,
         ] {
-            widget.corner_radius = egui::CornerRadius::from(4.0);
+            widget.corner_radius = egui::CornerRadius::ZERO;
         }
         ctx.set_style_of(egui::Theme::Light, style);
         ctx.set_theme(egui::ThemePreference::Light);

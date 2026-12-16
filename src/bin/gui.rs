@@ -1112,6 +1112,8 @@ impl eframe::App for App {
                     [ui.available_width(), 24.0],
                     egui::TextEdit::singleline(&mut self.query)
                         .id(egui::Id::unique(SEARCH_FIELD_ID))
+                        .align(Align2::LEFT_CENTER)
+                        .margin(egui::Margin::symmetric(6, 2))
                         .desired_width(f32::INFINITY),
                 );
                 if self.focus_search {
@@ -3193,5 +3195,48 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         }]);
         assert_eq!(margin_released, Vec::<(usize, usize)>::new());
+    }
+
+    #[test]
+    fn search_field_cursor_is_vertically_centered() {
+        let ctx = egui::Context::default();
+        load_fonts(&ctx);
+        apply_theme(&ctx, true);
+        let mut query = String::new();
+        let mut box_rect = Rect::NOTHING;
+        let mut cursor_rect = None;
+
+        for frame in 0..2 {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 200.0))),
+                ..Default::default()
+            };
+            raw.time = Some(frame as f64 * 0.1);
+            let output = ctx.run_ui(raw, |root_ui| {
+                egui::Panel::top("toolbar")
+                    .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(5, 4)))
+                    .show(root_ui, |ui| {
+                        let response = ui.add_sized(
+                            [ui.available_width(), 24.0],
+                            egui::TextEdit::singleline(&mut query)
+                                .id(egui::Id::unique(SEARCH_FIELD_ID))
+                                .align(Align2::LEFT_CENTER)
+                                .margin(egui::Margin::symmetric(6, 2))
+                                .desired_width(f32::INFINITY),
+                        );
+                        response.request_focus();
+                        box_rect = response.rect;
+                    });
+            });
+            cursor_rect = output.platform_output.ime.map(|ime| ime.cursor_rect);
+        }
+
+        let cursor = cursor_rect.expect("focused search field must report IME cursor_rect");
+        let top_gap = cursor.top() - box_rect.top();
+        let bottom_gap = box_rect.bottom() - cursor.bottom();
+        assert!(
+            (top_gap - bottom_gap).abs() <= 1.0,
+            "cursor not centered: top_gap={top_gap}, bottom_gap={bottom_gap}, box={box_rect:?}, cursor={cursor:?}"
+        );
     }
 }

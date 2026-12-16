@@ -2,63 +2,54 @@
 
 [Русский](README.md) | English
 
-Portable file and folder search for Windows x64. EveryRust indexes names,
-paths, and metadata in memory, then filters results as you type. The project
-includes the `everyrust-gui` desktop app, the `everyrust` command-line tool,
-and the `everyrust` Rust library.
+Fast local file and folder search for Windows x64. EveryRust keeps a compact name-and-metadata tree in memory, reads NTFS MFT and USN journals directly, and filters or sorts hundreds of thousands of entries in milliseconds as you type. The repository includes the `everyrust-gui` desktop app, the `everyrust-installer` Windows setup wizard, the `everyrust` CLI tool, and the `everyrust` Rust library.
 
 ![EveryRust window showing file search results](assets/everyrust-window.png)
 
-## Quick start
+## Installation and Quick Start
 
-Download the Windows x64 archive from **Releases**, extract it, and run
-`everyrust-gui.exe`. The app runs without installation.
+Download `everyrust-v*-windows-x64-setup.exe` from **Releases** and run it. The installer:
 
-By default, the app scans drive `C:\` and requests administrator
-privileges. To scan a single folder with your current privileges, run this
-PowerShell command from the folder containing the EXE:
+- installs `everyrust-gui.exe` to `C:\Program Files\EveryRust` (or a custom directory);
+- lets you store settings and the index cache in `%LOCALAPPDATA%\EveryRust` or the install folder;
+- optionally creates Start Menu and Desktop shortcuts and configures launch at Windows startup;
+- installs `uninstall.exe` and registers EveryRust in Windows Apps & Features.
+
+By default, `everyrust-gui.exe` requests administrator privileges and indexes `C:\` directly from the NTFS MFT. To open a single folder with your current privileges without UAC elevation:
 
 ```powershell
 .\everyrust-gui.exe --no-elevate 'D:\Work'
 ```
 
-Right-click the search box to open a folder or an `.efu`, `.csv`, or `.txt`
-file list. The same menu contains filters, export, bookmarks, search history,
-and the theme toggle. Closing the main window exits the app and stops file
-monitoring. Bookmarks and search history are kept for the current session.
+Right-click the search field to open a folder or an `.efu`, `.csv`, or `.txt` file list, toggle search filters, export results to `.txt`, access search history and bookmarks, switch between dark and light themes, or restart as administrator. Bookmarks and history persist for the current session.
 
-## Working with results
+## Working with Results
 
-- Click a column header to sort. Results start out sorted by size, largest
-  first. Drag a header divider to resize the column.
-- Double-click a result to open it. Right-click for **Open Folder** or
-  **Copy Path**. Click an empty area to clear the selection.
-- `Ctrl+F` focuses the search box, `Ctrl+O` opens a folder, and `F5` rescans
-  the current source. `Enter` opens the selected item, and `Esc` clears the search.
-- `Ctrl+C` copies the selected item's full path. When text is selected in the
-  search box, `Ctrl+C` copies that text instead.
-- `Del` moves the selected file to the Windows Recycle Bin and removes it from the results.
-- Changes to files of any size appear automatically in the indexed
-  folder or drive. Press `F5` for a full rescan. Imported file
-  lists are snapshots.
-- The status bar shows the result count, access errors, and details about
-  the selected item. The table processes rows that are fully or partially visible.
+- **Sorting & columns**: click any column header to sort (defaults to Size descending); drag column dividers to resize.
+- **Multi-item selection**:
+  - **Click and drag** across the table to marquee-select rows (with automatic edge scrolling);
+  - `Ctrl+click` and `Ctrl+drag` toggle or add to the selection;
+  - `Shift+click`, `Shift+Up/Down`, and `Shift+PageUp/PageDown` extend a range;
+  - `Ctrl+A` (when the search box is not focused) selects all items; clicking blank space clears the selection.
+- **Actions**: double-click or press `Enter` to open the focused item; right-click for **Open Folder** and **Copy Path** / **Copy Paths (N)**.
+- **Clipboard & delete**: `Ctrl+C` copies the selected path or all selected paths one per line (or copies highlighted text when the search box has a text selection). `Del` moves selected files to the Windows Recycle Bin.
+- **Shortcuts**: `Ctrl+F` focuses the search box, `Ctrl+O` opens a folder, `F5` reindexes the current source, and `Esc` clears the search query.
+- **Live updates**: NTFS volume changes (via the USN journal) and regular folder changes update the live index automatically.
+- **Status bar**: displays total item count, inaccessible folder count, scan state, and either single-item details or selected item count and total file size.
 
-## Search queries
+## Search Queries
 
 | Query | Matches |
 |---|---|
-| `report 2026` | Names containing both terms |
-| `report\|invoice` | Names containing either term |
-| `"report 2026"` | Names containing the phrase |
-| `*.pdf`, `?oo*` | Names matching a wildcard pattern |
-| `/log[0-9]+/` | Names matching a regular expression |
+| `report 2026` | Names containing both terms (AND) |
+| `report\|invoice` | Names containing either term (OR) |
+| `"report 2026"` | Exact phrase match |
+| `*.pdf`, `?oo*` | Wildcard match over the file name |
+| `/log[0-9]+/` | Regular expression |
 
-Search is case-insensitive by default. **Match Case**, **Match Whole Word**,
-**Match Path**, and **Regular Expression** are available under **Filters**
-in the search box's right-click menu.
+Matching is case-insensitive by default. **Match Case**, **Match Whole Word**, **Match Path**, and **Regular Expression** are available under **Filters** in the search box context menu.
 
-## Command line
+## Command Line
 
 ```powershell
 $searchCli = '.\target\release\everyrust.exe'
@@ -77,86 +68,54 @@ $searchCli = '.\target\release\everyrust.exe'
 & $searchCli -filelist 'D:\Lists\work.efu' -search '*.pdf' -export-txt 'results.txt'
 ```
 
-The `-case`, `-whole-word`, `-match-path`, and `-regex` flags control
-matching. Run `& $searchCli --help` for the full list of options.
+The `-case`, `-whole-word`, `-match-path`, and `-regex` flags control matching. Run `& $searchCli --help` for all options.
 
-EFU stores paths and optional size, timestamp, and attribute columns in a
-UTF-8 CSV file. Relative paths are resolved from the file list's directory.
+EFU files store paths and optional size, timestamps, and attribute columns in UTF-8 CSV; relative paths resolve from the file list's directory.
 
-## Build and test
+## Build and Test
 
-The build was tested on Windows x64 with Rust 1.100 and MinGW-w64
-(WinLibs with UCRT). GNU builds require `gcc`, `dlltool`, and `windres`
-on `PATH`. MSVC builds require Visual Studio Build Tools with C++
-support and the Windows SDK.
+Tested on Windows x64 with Rust 1.100 and MinGW-w64 (WinLibs UCRT), requiring `gcc`, `dlltool`, and `windres` on `PATH`. MSVC builds require Visual Studio Build Tools with C++ support and the Windows SDK.
 
 ```powershell
-cargo build --locked --release
+cargo build --locked --release --bin everyrust --bin everyrust-gui
+$env:EVERYRUST_INSTALLER_PAYLOAD = "$PWD\target\release\everyrust-gui.exe"
+cargo build --locked --release --bin everyrust-installer
+Remove-Item Env:EVERYRUST_INSTALLER_PAYLOAD
+
 cargo test --locked --release --all-targets
 ```
 
-The GUI is built as `target\release\everyrust-gui.exe` and the CLI as
-`target\release\everyrust.exe`. The source icon is
-[`assets/logo.ico`](assets/logo.ico). To make a portable copy, place
-the GUI executable in the destination folder.
+Release binaries are written to `target\release\everyrust-gui.exe`, `target\release\everyrust-installer.exe`, and `target\release\everyrust.exe`. The source icon is [`assets/logo.ico`](assets/logo.ico).
 
-## Project layout
+## Project Layout
 
 | File | Responsibility |
 |---|---|
-| [`src/scan.rs`](src/scan.rs) | Parallel directory scanning and metadata collection |
-| [`src/mft.rs`](src/mft.rs) | Reading the NTFS Master File Table (MFT) |
-| [`src/index.rs`](src/index.rs) | Compact index: a tree of names with metadata |
-| [`src/usn.rs`](src/usn.rs) | NTFS change journal (USN) and applying changes to the index |
-| [`src/cache.rs`](src/cache.rs) | Saving the index between runs |
-| [`src/search.rs`](src/search.rs) | Query parsing, filtering, and sorting |
-| [`src/efu.rs`](src/efu.rs) | Reading and writing file lists |
-| [`src/bin/gui.rs`](src/bin/gui.rs) | Main window, virtualized results table, and file actions |
-| [`src/bin/gui/live.rs`](src/bin/gui/live.rs) | File monitoring and batched index updates |
+| [`src/scan.rs`](src/scan.rs) | Parallel directory scanning (`FindFirstFileExW`) and MFT dispatch |
+| [`src/mft.rs`](src/mft.rs) | Direct NTFS Master File Table (MFT) reader and parser |
+| [`src/index.rs`](src/index.rs) | Compact flat-array tree index without duplicate lowercase strings |
+| [`src/usn.rs`](src/usn.rs) | NTFS change journal (USN) reader and incremental index updates |
+| [`src/cache.rs`](src/cache.rs) | Streaming index persistence between launches |
+| [`src/search.rs`](src/search.rs) | Query compiler, on-the-fly case-insensitive matcher, and parallel sort |
+| [`src/efu.rs`](src/efu.rs) | EFU/CSV/TXT file list reader and writer |
+| [`src/bin/gui.rs`](src/bin/gui.rs) | Main window, virtualized table, marquee selection, and file actions |
+| [`src/bin/gui/live.rs`](src/bin/gui/live.rs) | Live filesystem/USN monitoring and batched result-order updates |
+| [`src/bin/installer.rs`](src/bin/installer.rs) | Windows GUI installer and uninstaller |
 | [`src/main.rs`](src/main.rs) | Command-line interface |
 
-An NTFS drive root, such as `C:\`, is indexed by reading the Master File
-Table (MFT) directly from the volume, as Everything does. This needs
-administrator privileges and includes files in folders you cannot open. When
-the MFT cannot be read (no administrator privileges, or the drive is not NTFS),
-or when you open a regular folder, the index is built by a parallel directory
-walk with `FindFirstFileExW`. Set the `EVERYRUST_NO_MFT` environment variable
-to turn off MFT reading. An MFT index also contains the files inside folders
-that are reparse points, such as OneDrive cloud folders; the directory walk
-does not enter those folders.
+### Architecture & Performance
 
-The index is a tree, as in Everything: each entry keeps only its name, a link
-to its folder, and its metadata, and all names share one buffer. Full paths
-are built when needed. For 878,000 files the index takes about 90 MB; in
-version 0.2.7 it took about 470 MB.
+- **Direct MFT & USN indexing**: an NTFS drive root (`C:\`) launched with administrator rights is indexed straight from `$MFT`, including protected directories and reparse-point contents (such as OneDrive). Regular folders or non-elevated runs fall back to parallel `FindFirstFileExW` traversal. Set `EVERYRUST_NO_MFT` to disable MFT reads.
+- **Lean RAM footprint**: [`Nodes`](src/index.rs) stores all names in a single shared UTF-8 buffer with no duplicate lowercase string store, builds full paths only on demand, uses `u32` IDs for GUI result lists, and drops unused `created`/`attributes` arrays in the GUI (`strip_extra_meta`).
+- **Streaming disk cache**: the index and USN journal state stream to/from `%LOCALAPPDATA%\EveryRust` (disable via `EVERYRUST_NO_CACHE`). Subsequent launches load the cached index immediately and catch up via the USN journal without rescanning `$MFT`.
 
-The disk limits how fast the MFT can be read. On the test PC with an NVMe SSD
-(878,000 files, an 840 MiB MFT), reading took about 2 s at 460 MiB/s. The
-directory walk took 1.1 s with a warm Windows cache and 2.3 s without it. The
-window shows the saved index at once in both cases.
+> Set environment variables in an elevated console; UAC self-relaunch does not inherit non-elevated shell variables.
 
-After a scan and when the window closes, the index is saved to
-`%LOCALAPPDATA%\EveryRust`. For a drive read through the MFT, the position in
-the NTFS change journal (USN) is saved with it. On the next start, the app
-loads the index and applies only the changes from the journal, without
-reading the MFT again. While the app runs, it reads the journal every half
-second. When the journal is not available or was cleared, the app shows the
-saved index with `Updating…` and scans the drive again. Set
-`EVERYRUST_NO_CACHE` to turn off saving. The saved file holds the names of all files on the drive,
-including folders that a standard user cannot open.
+### Benchmarks (real `C:\` volume, `764,681` entries)
 
-Set environment variables in a console that runs as administrator. When the
-app restarts itself through UAC, the new process does not get them.
-
-Reparse points such as junctions appear in the results, and recursive scans
-skip their targets. With a directory walk, index coverage depends on directory
-access permissions.
-
-### Benchmarks
-
-These measurements use the directory walk of version 0.2.0. With a warm filesystem cache, the median time to scan, index, and sort the
-initial results for `C:\Windows` (212,000 entries) was 387 ms on the test PC. On an EFU list of
-456,304 entries, filtering and sorting took 72 ms for `*` and 32 ms
-for `*.dll`. Results vary with storage, permissions, and the dataset.
+- **Index memory in process**: `45.93 MB` (GUI slim mode) / `54.69 MB` (full CLI index with `created` & `attributes`).
+- **Cache size & load time**: `38.39 MB` on disk, `29.55 ms` to load (`~72.6 MB` peak Working Set using 64 KiB streaming I/O).
+- **Search latency (`764,681` entries)**: `3.38 ms` literal (`"system32"`), `1.88 ms` Unicode (`"отчёт"`), `2.55 ms` suffix glob (`"*.dll"`), `3.85 ms` contains glob (`"*config*"`), `18.39 ms` with `--match-path`, `43.45 ms` regex (`/\d{4}/`).
+- **Full sort (`764,681` entries)**: `4.64 ms` by Path, `10.32 ms` by Date Modified, `12.77 ms` by Size, `40.58 ms` by Name.
 
 Licensed under [MIT](LICENSE).
