@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.5
+
+### Русский
+
+- В GUI добавлено множественное выделение элементов перетягиванием мыши (рамкой) с проверкой пересечения области колонок и автопрокруткой у краёв списка.
+- Поддержаны `Ctrl+клик`, `Shift+клик`, `Ctrl+перетягивание`, `Shift+стрелки` / `Shift+PageUp/PageDown`, `Ctrl+A` (вне поля поиска), построчное копирование всех выделенных путей (`Ctrl+C` / контекстное меню), удаление выбранных файлов в Корзину (`Delete`) и отображение количества и суммарного размера в статус-баре.
+
+### English
+
+- Added multi-item rubber-band (marquee) drag selection in the GUI with column-bounds hit testing and edge auto-scrolling.
+- Added `Ctrl+click`, `Shift+click`, `Ctrl+drag`, `Shift+Arrow` / `Shift+PageUp/PageDown`, `Ctrl+A` (outside the search box), multi-path clipboard copy (`Ctrl+C` / context menu), batch Recycle Bin deletion (`Delete`), and selected count + total size summary in the status bar.
+
 ## 0.3.4
 
 ### Русский

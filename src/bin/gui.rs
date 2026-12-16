@@ -15,7 +15,7 @@ use eframe::egui;
 use egui::emath::GuiRounding;
 use egui::epaint::text::{HintingTarget, SmoothHinting};
 use egui::{
-    Align, Align2, Color32, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2,
+    Align, Align2, Color32, FontId, Key, PointerButton, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
 
 use everyrust::efu;
@@ -33,6 +33,7 @@ const ROW_ICON_SIZE: f32 = 16.0;
 const HEADER_HEIGHT: f32 = 24.0;
 const FONT_SIZE: f32 = 12.0;
 const COLUMN_GRIP: f32 = 4.0;
+const MARQUEE_THRESHOLD: f32 = 4.0;
 const ACCENT: Color32 = Color32::WHITE;
 const SEARCH_FIELD_ID: &str = "search_field";
 
@@ -90,6 +91,134 @@ enum Action {
     RestartAsAdmin,
 }
 
+/// Compact multi-row selection stored as sorted, disjoint inclusive row ranges.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Selection {
+    ranges: Vec<(usize, usize)>,
+    anchor: Option<usize>,
+    focus: Option<usize>,
+}
+
+impl Selection {
+    fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.ranges.iter().map(|&(a, b)| b - a + 1).sum()
+    }
+
+    fn clear(&mut self) {
+        self.ranges.clear();
+        self.anchor = None;
+        self.focus = None;
+    }
+
+    fn contains(&self, row: usize) -> bool {
+        let idx = self.ranges.partition_point(|&(a, _)| a <= row);
+        idx > 0 && row <= self.ranges[idx - 1].1
+    }
+
+    fn primary(&self) -> Option<usize> {
+        self.focus
+            .filter(|&row| self.contains(row))
+            .or_else(|| self.ranges.first().map(|&(a, _)| a))
+    }
+
+    fn set_single(&mut self, row: usize) {
+        self.ranges.clear();
+        self.ranges.push((row, row));
+        self.anchor = Some(row);
+        self.focus = Some(row);
+    }
+
+    fn add_range(&mut self, a: usize, b: usize) {
+        let (mut lo, mut hi) = if a <= b { (a, b) } else { (b, a) };
+        let start_idx = self
+            .ranges
+            .partition_point(|&(_, end)| end.saturating_add(1) < lo);
+        let mut remove_end = start_idx;
+        while remove_end < self.ranges.len() && self.ranges[remove_end].0 <= hi.saturating_add(1) {
+            lo = lo.min(self.ranges[remove_end].0);
+            hi = hi.max(self.ranges[remove_end].1);
+            remove_end += 1;
+        }
+        self.ranges.splice(start_idx..remove_end, std::iter::once((lo, hi)));
+    }
+
+    fn remove_row(&mut self, row: usize) {
+        let idx = self.ranges.partition_point(|&(a, _)| a <= row);
+        if idx == 0 {
+            return;
+        }
+        let slot = idx - 1;
+        let (a, b) = self.ranges[slot];
+        if row > b {
+            return;
+        }
+        if a == b {
+            self.ranges.remove(slot);
+        } else if row == a {
+            self.ranges[slot].0 = a + 1;
+        } else if row == b {
+            self.ranges[slot].1 = b - 1;
+        } else {
+            self.ranges[slot].1 = row - 1;
+            self.ranges.insert(slot + 1, (row + 1, b));
+        }
+    }
+
+    fn toggle(&mut self, row: usize) {
+        if self.contains(row) {
+            self.remove_row(row);
+        } else {
+            self.add_range(row, row);
+        }
+        self.anchor = Some(row);
+        self.focus = Some(row);
+    }
+
+    fn select_range_to(&mut self, row: usize, additive: bool) {
+        let anchor = self.anchor.unwrap_or(row);
+        if !additive {
+            self.ranges.clear();
+        }
+        self.add_range(anchor, row);
+        self.anchor = Some(anchor);
+        self.focus = Some(row);
+    }
+
+    fn select_all(&mut self, len: usize) {
+        self.ranges.clear();
+        if len > 0 {
+            self.ranges.push((0, len - 1));
+            self.anchor = Some(0);
+            self.focus = Some(0);
+        } else {
+            self.anchor = None;
+            self.focus = None;
+        }
+    }
+
+    fn iter_rows(&self) -> impl Iterator<Item = usize> + '_ {
+        self.ranges.iter().flat_map(|&(a, b)| a..=b)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MarqueeDrag {
+    origin_in_table: Pos2,
+    current_in_table: Pos2,
+    active: bool,
+    base: Selection,
+}
+
+struct SelectionSnapshot {
+    ids: HashSet<u32>,
+    focus_id: Option<u32>,
+    anchor_id: Option<u32>,
+}
+
 struct App {
     index: Option<SearchIndex>,
     hits: Vec<u32>,
@@ -107,7 +236,8 @@ struct App {
     sort: SortKey,
     descending: bool,
     column_widths: [f32; 4],
-    selected: Option<usize>,
+    selection: Selection,
+    marquee: Option<MarqueeDrag>,
     search_time: Option<Duration>,
     scanning: bool,
     receiver: Option<Receiver<ScanMessage>>,
@@ -174,7 +304,8 @@ impl App {
             sort: SortKey::Size,
             descending: true,
             column_widths: [244.0, 280.0, 108.0, 150.0],
-            selected: None,
+            selection: Selection::default(),
+            marquee: None,
             search_time: None,
             scanning: false,
             receiver: None,
@@ -303,7 +434,8 @@ impl App {
         self.scanning = true;
         self.status_error = None;
         self.unreadable = 0;
-        self.selected = None;
+        self.selection.clear();
+        self.marquee = None;
         self.journal = None;
         let sort = (self.sort, self.descending);
         let ctx = ctx.clone();
@@ -356,12 +488,14 @@ impl App {
     fn show_scan(&mut self, scan: IndexedScan) {
         let selected_path = self.selected_entry().map(|entry| entry.path);
         let selected_record = self
-            .selected
+            .selection
+            .primary()
             .and_then(|row| self.active_hits().get(row))
             .and_then(|&id| self.index.as_ref()?.record(id as usize));
         self.hits = Vec::new();
         self.hits_filtered = false;
-        self.selected = None;
+        self.selection.clear();
+        self.marquee = None;
         self.date_labels.clear();
         // Freeing millions of entries takes a while; keep the UI responsive.
         if let Some(previous) = self.index.replace(scan.index) {
@@ -385,7 +519,9 @@ impl App {
             };
             if let Some(id) = id {
                 let target = id as u32;
-                self.selected = self.active_hits().iter().position(|&hit| hit == target);
+                if let Some(row) = self.active_hits().iter().position(|&hit| hit == target) {
+                    self.selection.set_single(row);
+                }
             }
         }
     }
@@ -443,7 +579,8 @@ impl App {
             return;
         }
         self.dirty = true;
-        let selected_id = self.selected.and_then(|row| self.active_hits().get(row)).copied();
+        let snapshot = self.snapshot_selection();
+        let selected_id = snapshot.focus_id;
         let Some(index) = self.index.as_mut() else {
             return;
         };
@@ -458,7 +595,7 @@ impl App {
             search::sort_hits_u32(index, &mut self.result_order, self.order_sort.0, self.order_sort.1);
             self.hits = Vec::new();
             self.hits_filtered = false;
-            self.selected = None;
+            self.selection.clear();
             self.recompute();
             if let (Some(path), Some(index)) = (selected_path, self.index.as_mut()) {
                 let id = match selected_record {
@@ -467,21 +604,86 @@ impl App {
                 };
                 if let Some(id) = id {
                     let target = id as u32;
-                    self.selected = self.active_hits().iter().position(|&hit| hit == target);
+                    if let Some(row) = self.active_hits().iter().position(|&hit| hit == target) {
+                        self.selection.set_single(row);
+                    }
                 }
             }
             return;
         }
         live::update_order(index, &mut self.result_order, self.order_sort, &applied);
-        self.selected = None;
+        self.selection.clear();
         self.hits = Vec::new();
         self.hits_filtered = false;
         self.recompute();
-        if let (Some(id), Some(index)) = (selected_id, &self.index) {
-            if index.is_live(id as usize) {
-                self.selected = self.active_hits().iter().position(|&hit| hit == id);
+        self.restore_selection(snapshot);
+    }
+
+    fn snapshot_selection(&self) -> SelectionSnapshot {
+        let hits = self.active_hits();
+        let focus_id = self.selection.primary().and_then(|r| hits.get(r)).copied();
+        let anchor_id = self.selection.anchor.and_then(|r| hits.get(r)).copied();
+        let ids = if !self.selection.is_empty() && self.selection.len() <= 4096 {
+            self.selection
+                .iter_rows()
+                .filter_map(|row| hits.get(row).copied())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        SelectionSnapshot {
+            ids,
+            focus_id,
+            anchor_id,
+        }
+    }
+
+    fn restore_selection(&mut self, snapshot: SelectionSnapshot) {
+        self.selection.clear();
+        let hits = if self.hits_filtered {
+            &self.hits
+        } else {
+            &self.result_order
+        };
+        if snapshot.ids.is_empty() {
+            if let Some(focus_id) = snapshot.focus_id {
+                if let Some(row) = hits.iter().position(|&hit| hit == focus_id) {
+                    self.selection.set_single(row);
+                }
+            }
+            return;
+        }
+        let mut focus = None;
+        let mut anchor = None;
+        let mut run_start: Option<usize> = None;
+        let mut run_end = 0usize;
+        for (row, &id) in hits.iter().enumerate() {
+            if snapshot.ids.contains(&id) {
+                match run_start {
+                    Some(_) if row == run_end + 1 => run_end = row,
+                    Some(start) => {
+                        self.selection.ranges.push((start, run_end));
+                        run_start = Some(row);
+                        run_end = row;
+                    }
+                    None => {
+                        run_start = Some(row);
+                        run_end = row;
+                    }
+                }
+                if snapshot.focus_id == Some(id) {
+                    focus = Some(row);
+                }
+                if snapshot.anchor_id == Some(id) {
+                    anchor = Some(row);
+                }
             }
         }
+        if let Some(start) = run_start {
+            self.selection.ranges.push((start, run_end));
+        }
+        self.selection.focus = focus.or_else(|| self.selection.ranges.first().map(|&(a, _)| a));
+        self.selection.anchor = anchor.or(self.selection.focus);
     }
 
     /// Saves the index when it changed, so the next start can use it.
@@ -500,6 +702,7 @@ impl App {
         let Some(index) = &self.index else {
             self.hits = Vec::new();
             self.hits_filtered = false;
+            self.selection.clear();
             return;
         };
         let started = Instant::now();
@@ -522,7 +725,7 @@ impl App {
             search::sort_hits_u32(index, &mut self.result_order, sort.0, sort.1);
             self.order_sort = sort;
         }
-        let selected_entry = self.selected.and_then(|row| self.active_hits().get(row)).copied();
+        let snapshot = self.snapshot_selection();
         if let Some(query) = &query {
             self.hits = search::filter_ordered_u32(index, query, &self.result_order);
             self.hits_filtered = true;
@@ -532,26 +735,75 @@ impl App {
         }
         self.status_error = None;
         self.search_time = Some(started.elapsed());
-        self.selected = selected_entry
-            .and_then(|entry| self.active_hits().iter().position(|&candidate| candidate == entry));
+        self.restore_selection(snapshot);
     }
 
-    fn move_selection(&mut self, delta: isize) {
+    fn move_selection(&mut self, delta: isize, extend: bool) {
         let len = self.active_hits().len();
         if len == 0 {
             return;
         }
-        let current = self.selected.unwrap_or(0) as isize;
+        let current = self.selection.primary().unwrap_or(0) as isize;
         let next = (current + delta).clamp(0, len as isize - 1) as usize;
-        self.selected = Some(next);
+        if extend {
+            self.selection.select_range_to(next, false);
+        } else {
+            self.selection.set_single(next);
+        }
         self.scroll_to_selection = true;
     }
 
     fn selected_entry(&self) -> Option<Entry> {
         let index = self.index.as_ref()?;
-        let position = self.selected?;
+        let position = self.selection.primary()?;
         let entry_index = *self.active_hits().get(position)? as usize;
         Some(index.entry(entry_index))
+    }
+
+    fn copy_selected_paths(&self, ctx: &egui::Context) {
+        let Some(index) = &self.index else {
+            return;
+        };
+        if self.selection.is_empty() {
+            return;
+        }
+        let hits = self.active_hits();
+        let separator = if cfg!(windows) { "\r\n" } else { "\n" };
+        let mut text = String::new();
+        for row in self.selection.iter_rows() {
+            if let Some(&id) = hits.get(row) {
+                if !text.is_empty() {
+                    text.push_str(separator);
+                }
+                text.push_str(&index.path(id as usize).display().to_string());
+            }
+        }
+        if !text.is_empty() {
+            ctx.copy_text(text);
+        }
+    }
+
+    fn selected_summary(&self) -> (usize, u64, bool) {
+        let Some(index) = &self.index else {
+            return (0, 0, false);
+        };
+        let hits = self.active_hits();
+        let count = self.selection.len();
+        let mut total_size = 0u64;
+        let mut has_file_size = false;
+        // Summarize total size across selected files; cap work for huge Ctrl+A selections.
+        for row in self.selection.iter_rows().take(100_000) {
+            if let Some(&id) = hits.get(row) {
+                let id = id as usize;
+                if !index.is_dir(id) {
+                    if let Some(size) = index.size(id) {
+                        total_size = total_size.saturating_add(size);
+                        has_file_size = true;
+                    }
+                }
+            }
+        }
+        (count, total_size, has_file_size)
     }
 
     fn record_search(&mut self) {
@@ -570,12 +822,14 @@ impl App {
             up,
             page_down,
             page_up,
+            shift,
             enter,
             ctrl_f,
             f5,
             escape,
             copy,
             open_folder,
+            select_all,
         ) = ctx.input(|input| {
             let ctrl = input.modifiers.command || input.modifiers.ctrl;
             (
@@ -583,6 +837,7 @@ impl App {
                 input.key_pressed(Key::ArrowUp),
                 input.key_pressed(Key::PageDown),
                 input.key_pressed(Key::PageUp),
+                input.modifiers.shift,
                 input.key_pressed(Key::Enter),
                 ctrl && input.key_pressed(Key::F),
                 input.key_pressed(Key::F5),
@@ -591,6 +846,7 @@ impl App {
                 input.events.iter().any(|event| matches!(event, egui::Event::Copy))
                     || ctrl && input.key_pressed(Key::C),
                 ctrl && input.key_pressed(Key::O),
+                ctrl && input.key_pressed(Key::A),
             )
         });
 
@@ -608,19 +864,24 @@ impl App {
             self.focus_search = true;
         }
         if down {
-            self.move_selection(1);
+            self.move_selection(1, shift);
         }
         if up {
-            self.move_selection(-1);
+            self.move_selection(-1, shift);
         }
         if page_down {
-            self.move_selection(15);
+            self.move_selection(15, shift);
         }
         if page_up {
-            self.move_selection(-15);
+            self.move_selection(-15, shift);
         }
-        if (down || up || page_down || page_up) && self.selected.is_some() {
+        if (down || up || page_down || page_up) && !self.selection.is_empty() {
             ctx.memory_mut(|memory| memory.surrender_focus(egui::Id::unique(SEARCH_FIELD_ID)));
+        }
+        let search_focused =
+            ctx.memory(|memory| memory.has_focus(egui::Id::unique(SEARCH_FIELD_ID)));
+        if select_all && !search_focused && !self.show_about {
+            self.selection.select_all(self.active_hits().len());
         }
         if enter {
             self.record_search();
@@ -634,7 +895,7 @@ impl App {
             && !self.scanning
             && !self.show_about
             && !self.focus_search
-            && !ctx.memory(|memory| memory.has_focus(egui::Id::unique(SEARCH_FIELD_ID)))
+            && !search_focused
             && ctx.input(|input| {
                 input.events.iter().any(|event| matches!(
                     event,
@@ -648,33 +909,46 @@ impl App {
                 ))
             })
         {
-            self.delete_selected_file();
+            self.delete_selected_files();
         }
     }
 
-    fn delete_selected_file(&mut self) {
-        let Some(entry) = self.selected_entry().filter(|entry| !entry.is_dir) else {
+    fn delete_selected_files(&mut self) {
+        let Some(index) = &self.index else {
             return;
         };
-        let path = entry.path.clone();
-        match recycle_file(&path) {
+        let hits = self.active_hits();
+        let mut targets: Vec<(usize, PathBuf)> = Vec::new();
+        for row in self.selection.iter_rows() {
+            let Some(&raw_id) = hits.get(row) else {
+                continue;
+            };
+            let id = raw_id as usize;
+            if !index.is_dir(id) {
+                targets.push((id, index.path(id)));
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let paths: Vec<PathBuf> = targets.iter().map(|(_, path)| path.clone()).collect();
+        match recycle_files(&paths) {
             Ok(true) => {}
             Ok(false) => return,
             Err(error) => {
-                self.status_error = Some(format!("Could not delete {}: {error}", path.display()));
+                self.status_error = Some(format!("Could not delete selected files: {error}"));
                 return;
             }
         }
         if self.watch.as_ref().is_some_and(|watch| !watch.is_journal()) {
-            self.deleted_files.insert(path.clone());
+            for path in paths {
+                self.deleted_files.insert(path);
+            }
         }
-        let selected_id = self
-            .selected
-            .and_then(|row| self.active_hits().get(row))
-            .map(|&id| id as usize);
-        if let (Some(index), Some(id)) = (self.index.as_mut(), selected_id) {
+        let ids: Vec<usize> = targets.into_iter().map(|(id, _)| id).collect();
+        if let Some(index) = self.index.as_mut() {
             let applied = everyrust::usn::Applied {
-                removed: index.remove(&[id]),
+                removed: index.remove(&ids),
                 ..Default::default()
             };
             self.apply_changes(applied);
@@ -797,9 +1071,7 @@ impl App {
                 }
             }
             Action::CopySelectedPath => {
-                if let Some(entry) = self.selected_entry() {
-                    ctx.copy_text(entry.path.display().to_string());
-                }
+                self.copy_selected_paths(ctx);
             }
             Action::RestartAsAdmin => {
                 let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -900,7 +1172,17 @@ impl eframe::App for App {
                         ui.spinner();
                         ui.weak(if self.showing_saved { "Updating…" } else { "Scanning…" });
                     }
-                    if let Some(entry) = self.selected_entry() {
+                    let (sel_count, sel_bytes, has_sel_size) = self.selected_summary();
+                    if sel_count > 1 {
+                        ui.label(
+                            RichText::new(format!("· {} selected", format_count(sel_count as u64)))
+                                .size(12.0),
+                        );
+                        if has_sel_size {
+                            ui.separator();
+                            ui.label(format!("Total size: {}", status_size(sel_bytes)));
+                        }
+                    } else if let Some(entry) = self.selected_entry() {
                         if let Some(bytes) = entry.size.filter(|_| !entry.is_dir) {
                             ui.separator();
                             ui.label(format!("Size: {}", status_size(bytes)));
@@ -920,7 +1202,6 @@ impl eframe::App for App {
                 });
             });
 
-        let selected = self.selected;
         let sort = self.sort;
         let descending = self.descending;
         let scroll_to_selection = self.scroll_to_selection;
@@ -949,15 +1230,21 @@ impl eframe::App for App {
                     } else {
                         &self.result_order
                     };
+                    let no_drag_scroll = egui::scroll_area::ScrollSource {
+                        drag: egui::scroll_area::DragScroll::Never,
+                        ..Default::default()
+                    };
                     egui::ScrollArea::horizontal()
                         .auto_shrink([false, false])
+                        .scroll_source(no_drag_scroll)
                         .show(ui, |ui| {
                             ui.set_min_width(width);
                             draw_table(
                                 ui,
                                 index,
                                 active_hits,
-                                selected,
+                                &mut self.selection,
+                                &mut self.marquee,
                                 sort,
                                 descending,
                                 &palette,
@@ -982,34 +1269,33 @@ impl eframe::App for App {
             }
             self.recompute();
         }
-        if let Some(row) = event.select {
-            self.selected = Some(row);
+        if event.focus_table {
             ctx.memory_mut(|memory| memory.surrender_focus(egui::Id::unique(SEARCH_FIELD_ID)));
-        } else if event.clear_selection {
-            self.selected = None;
         }
         if let Some(row) = event.open {
-            self.selected = Some(row);
+            self.selection.set_single(row);
             self.record_search();
             if let Some(entry) = self.selected_entry() {
                 open_path(&entry.path);
             }
         }
         if let Some(row) = event.open_containing {
-            self.selected = Some(row);
-            if let Some(entry) = self.selected_entry() {
-                if entry.is_dir {
-                    let _ = std::process::Command::new("explorer").arg(&entry.path).spawn();
-                } else {
-                    reveal_path(&entry.path);
+            if !self.selection.contains(row) {
+                self.selection.set_single(row);
+            }
+            if let Some(&id) = self.active_hits().get(row) {
+                if let Some(index) = &self.index {
+                    let entry = index.entry(id as usize);
+                    if entry.is_dir {
+                        let _ = std::process::Command::new("explorer").arg(&entry.path).spawn();
+                    } else {
+                        reveal_path(&entry.path);
+                    }
                 }
             }
         }
-        if let Some(row) = event.copy_path {
-            self.selected = Some(row);
-            if let Some(entry) = self.selected_entry() {
-                ctx.copy_text(entry.path.display().to_string());
-            }
+        if event.copy_selected {
+            self.copy_selected_paths(&ctx);
         }
 
         if self.show_about {
@@ -1047,11 +1333,10 @@ impl eframe::App for App {
 
 #[derive(Default)]
 struct TableEvent {
-    select: Option<usize>,
-    clear_selection: bool,
+    focus_table: bool,
     open: Option<usize>,
     open_containing: Option<usize>,
-    copy_path: Option<usize>,
+    copy_selected: bool,
     sort_click: Option<SortKey>,
 }
 
@@ -1109,7 +1394,8 @@ fn draw_table(
     ui: &mut egui::Ui,
     index: &SearchIndex,
     hits: &[u32],
-    selected: Option<usize>,
+    selection: &mut Selection,
+    marquee: &mut Option<MarqueeDrag>,
     sort: SortKey,
     descending: bool,
     palette: &Palette,
@@ -1138,14 +1424,16 @@ fn draw_table(
         header_rect.left_top() + Vec2::new(table_width, 0.0),
         header_rect.right_bottom(),
     );
-    if blank_header.is_positive() {
-        event.clear_selection = ui
+    if blank_header.is_positive()
+        && ui
             .interact(
                 blank_header,
                 ui.make_persistent_id("blank-header"),
                 Sense::click(),
             )
-            .clicked();
+            .clicked()
+    {
+        selection.clear();
     }
     let painter = ui.painter();
     painter.rect_filled(header_rect, 0.0, palette.header_bg);
@@ -1259,14 +1547,103 @@ fn draw_table(
     if date_labels.len() >= 4096 {
         date_labels.clear();
     }
+    let no_drag_scroll = egui::scroll_area::ScrollSource {
+        drag: egui::scroll_area::DragScroll::Never,
+        ..Default::default()
+    };
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
+        .scroll_source(no_drag_scroll)
         .show_viewport(ui, |ui, viewport| {
             let start = ui.max_rect().min;
             let width = ui.available_width();
             let rows_height = hits.len() as f32 * ROW_STRIDE;
             ui.set_height(rows_height);
             let visible = viewport.translate(start.to_vec2()).intersect(ui.clip_rect());
+            let (primary_down, primary_pressed, press_origin, pointer_pos, modifiers) = ui.input(|i| {
+                (
+                    i.pointer.primary_down(),
+                    i.pointer.button_pressed(PointerButton::Primary),
+                    i.pointer.press_origin(),
+                    i.pointer.latest_pos().or(i.pointer.interact_pos()),
+                    i.modifiers,
+                )
+            });
+            let popup_open = egui::Popup::is_any_open(ui.ctx());
+            let mut suppress_click = false;
+            if primary_pressed && !popup_open {
+                if let Some(pos) = press_origin.or(pointer_pos).filter(|&p| {
+                    visible.contains(p)
+                        && ui
+                            .ctx()
+                            .layer_id_at(p)
+                            .is_none_or(|layer| layer == ui.layer_id())
+                }) {
+                    let origin_in_table = Pos2::new(pos.x - start.x, pos.y - start.y);
+                    let additive = modifiers.ctrl || modifiers.command || modifiers.shift;
+                    let base = if additive {
+                        selection.clone()
+                    } else {
+                        Selection::default()
+                    };
+                    *marquee = Some(MarqueeDrag {
+                        origin_in_table,
+                        current_in_table: origin_in_table,
+                        active: false,
+                        base,
+                    });
+                }
+            }
+            if primary_down {
+                if let Some(drag) = marquee.as_mut() {
+                    if let Some(pos) = pointer_pos {
+                        drag.current_in_table = Pos2::new(pos.x - start.x, pos.y - start.y);
+                        if !drag.active
+                            && (drag.current_in_table - drag.origin_in_table).length()
+                                > MARQUEE_THRESHOLD
+                        {
+                            drag.active = true;
+                            event.focus_table = true;
+                        }
+                        if drag.active {
+                            *selection = drag.base.clone();
+                            if let Some((first, last)) = marquee_row_range(
+                                drag.origin_in_table,
+                                drag.current_in_table,
+                                table_width,
+                                hits.len(),
+                            ) {
+                                selection.add_range(first, last);
+                                let dragging_down =
+                                    drag.current_in_table.y >= drag.origin_in_table.y;
+                                selection.anchor = Some(if dragging_down { first } else { last });
+                                selection.focus = Some(if dragging_down { last } else { first });
+                            }
+                            let edge = 14.0;
+                            let mut scroll_delta = 0.0f32;
+                            if pos.y < visible.top() + edge {
+                                scroll_delta =
+                                    ((visible.top() + edge - pos.y) * 0.8).clamp(2.0, 24.0);
+                            } else if pos.y > visible.bottom() - edge {
+                                scroll_delta =
+                                    -((pos.y - (visible.bottom() - edge)) * 0.8).clamp(2.0, 24.0);
+                            }
+                            if scroll_delta != 0.0 {
+                                ui.scroll_with_delta_animation(
+                                    Vec2::new(0.0, scroll_delta),
+                                    egui::style::ScrollAnimation::none(),
+                                );
+                            }
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                }
+            } else if let Some(drag) = marquee.take() {
+                if drag.active {
+                    suppress_click = true;
+                }
+            }
+            let marquee_active = marquee.as_ref().is_some_and(|m| m.active);
             let blank_areas = [
                 (
                     "below-results",
@@ -1283,16 +1660,26 @@ fn draw_table(
                     ),
                 ),
             ];
+            let mut clear_on_blank = false;
             for (id, area) in blank_areas {
                 let area = area.intersect(visible);
                 if area.is_positive() {
-                    event.clear_selection |= ui
+                    clear_on_blank |= ui
                         .interact(area, ui.make_persistent_id(id), Sense::click())
                         .clicked();
                 }
             }
+            if clear_on_blank
+                && !suppress_click
+                && !marquee_active
+                && !modifiers.ctrl
+                && !modifiers.command
+                && !modifiers.shift
+            {
+                selection.clear();
+            }
             let range = visible_rows(viewport.y_range(), hits.len());
-            if let Some(row) = selected.filter(|_| scroll_to_selection) {
+            if let Some(row) = selection.primary().filter(|_| scroll_to_selection) {
                 let row_rect = Rect::from_min_size(
                     start + Vec2::new(0.0, row as f32 * ROW_STRIDE),
                     Vec2::new(width, ROW_STRIDE),
@@ -1303,6 +1690,7 @@ fn draw_table(
                 start + Vec2::new(0.0, range.start as f32 * ROW_STRIDE),
                 start + Vec2::new(width, range.end as f32 * ROW_STRIDE),
             );
+            let focus_row = selection.primary();
             ui.scope_builder(egui::UiBuilder::new().max_rect(visible_rect), |ui| {
                 ui.skip_ahead_auto_ids(range.start);
                 for row in range {
@@ -1321,8 +1709,9 @@ fn draw_table(
                         ui.make_persistent_id(("file", hits[row])),
                         Sense::click(),
                     );
-                    let is_selected = selected == Some(row);
-                    let hovered = response.hovered() && !is_selected;
+                    let is_selected = selection.contains(row);
+                    let is_focused = is_selected && focus_row == Some(row);
+                    let hovered = response.hovered() && !is_selected && !marquee_active;
                     let background = if is_selected {
                         palette.selected_bg
                     } else if hovered {
@@ -1340,7 +1729,7 @@ fn draw_table(
                     if background != Color32::TRANSPARENT && highlight_rect.is_positive() {
                         ui.painter().rect_filled(highlight_rect, 0.0, background);
                     }
-                    if is_selected && highlight_rect.is_positive() {
+                    if is_focused && highlight_rect.is_positive() {
                         paint_selection_outline(ui, highlight_rect, palette.selected_outline);
                     }
                     let color = if is_selected {
@@ -1409,12 +1798,29 @@ fn draw_table(
                         x += column_width;
                     }
 
-                    if response.clicked() {
-                        event.select = Some(row);
+                    if !suppress_click && !marquee_active && response.clicked() {
+                        let ctrl = modifiers.ctrl || modifiers.command;
+                        if modifiers.shift {
+                            selection.select_range_to(row, ctrl);
+                        } else if ctrl {
+                            selection.toggle(row);
+                        } else {
+                            selection.set_single(row);
+                        }
+                        event.focus_table = true;
+                    }
+                    if response.secondary_clicked() && !selection.contains(row) {
+                        selection.set_single(row);
+                        event.focus_table = true;
                     }
                     if response.double_clicked() {
                         event.open = Some(row);
                     }
+                    let copy_label = if selection.len() > 1 {
+                        format!("Copy Paths ({})", selection.len())
+                    } else {
+                        "Copy Path".to_owned()
+                    };
                     egui::Popup::context_menu(&response)
                         .width(146.0)
                         .frame(
@@ -1426,24 +1832,73 @@ fn draw_table(
                         .show(|ui| {
                             ui.set_width(142.0);
                             ui.spacing_mut().item_spacing.y = 0.0;
-                            for (label, action) in [
-                                ("Open Folder", &mut event.open_containing),
-                                ("Copy Path", &mut event.copy_path),
-                            ] {
-                                let button = egui::Button::new(label)
-                                    .frame_when_inactive(false)
-                                    .min_size(Vec2::new(ui.available_width(), 23.0));
-                                if ui.add(button).clicked() {
-                                    *action = Some(row);
-                                    ui.close();
-                                }
+                            let open_button = egui::Button::new("Open Folder")
+                                .frame_when_inactive(false)
+                                .min_size(Vec2::new(ui.available_width(), 23.0));
+                            if ui.add(open_button).clicked() {
+                                event.open_containing = Some(row);
+                                ui.close();
+                            }
+                            let copy_button = egui::Button::new(copy_label)
+                                .frame_when_inactive(false)
+                                .min_size(Vec2::new(ui.available_width(), 23.0));
+                            if ui.add(copy_button).clicked() {
+                                event.copy_selected = true;
+                                ui.close();
                             }
                         });
                 }
             });
+            if let Some(drag) = marquee.as_ref().filter(|d| d.active) {
+                let rect = Rect::from_two_pos(
+                    start + drag.origin_in_table.to_vec2(),
+                    start + drag.current_in_table.to_vec2(),
+                )
+                .intersect(visible);
+                if rect.is_positive() {
+                    let painter = ui.painter().with_clip_rect(visible);
+                    painter.rect_filled(
+                        rect,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(0, 120, 215, 45),
+                    );
+                    painter.rect_stroke(
+                        rect,
+                        0.0,
+                        Stroke::new(1.0, Color32::from_rgb(0, 120, 215)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
         });
 
     event
+}
+
+fn marquee_row_range(
+    origin_in_table: Pos2,
+    current_in_table: Pos2,
+    table_width: f32,
+    total: usize,
+) -> Option<(usize, usize)> {
+    if total == 0 {
+        return None;
+    }
+    let x_min = origin_in_table.x.min(current_in_table.x);
+    let x_max = origin_in_table.x.max(current_in_table.x);
+    if x_max < 0.0 || x_min > table_width {
+        return None;
+    }
+    let y_min = origin_in_table.y.min(current_in_table.y);
+    let y_max = origin_in_table.y.max(current_in_table.y);
+    let rows_height = total as f32 * ROW_STRIDE;
+    if y_max < 0.0 || y_min >= rows_height {
+        return None;
+    }
+    let first = ((y_min.max(0.0) / ROW_STRIDE).floor() as usize).min(total - 1);
+    let clamped_max = y_max.min(rows_height - 0.001).max(0.0);
+    let last = ((clamped_max / ROW_STRIDE).floor() as usize).min(total - 1);
+    (first <= last).then_some((first, last))
 }
 
 fn visible_rows(viewport: egui::emath::Rangef, total: usize) -> std::ops::Range<usize> {
@@ -1952,7 +2407,7 @@ fn open_and_select_in_explorer(path: &Path) -> bool {
 fn reveal_path(_path: &Path) {}
 
 #[cfg(windows)]
-fn recycle_file(path: &Path) -> anyhow::Result<bool> {
+fn recycle_files(paths: &[PathBuf]) -> anyhow::Result<bool> {
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Component, Prefix};
 
@@ -1961,35 +2416,44 @@ fn recycle_file(path: &Path) -> anyhow::Result<bool> {
         FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW, SHFileOperationW,
     };
 
-    for component in path.components() {
-        if let Component::Normal(name) = component {
-            let bytes = name.as_encoded_bytes();
-            anyhow::ensure!(
-                !bytes.ends_with(b".") && !bytes.ends_with(b" ")
-                    && !bytes.iter().any(|&byte| matches!(byte, 0..=31 | b':' | b'*' | b'?')),
-                "Windows Shell cannot safely recycle this path"
-            );
+    let mut source: Vec<u16> = Vec::new();
+    for path in paths {
+        for component in path.components() {
+            if let Component::Normal(name) = component {
+                let bytes = name.as_encoded_bytes();
+                anyhow::ensure!(
+                    !bytes.ends_with(b".") && !bytes.ends_with(b" ")
+                        && !bytes.iter().any(|&byte| matches!(byte, 0..=31 | b':' | b'*' | b'?')),
+                    "Windows Shell cannot safely recycle this path"
+                );
+            }
+        }
+        let path = std::path::absolute(path)?;
+        let ordinary_path = matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::UNC(..))
+        );
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        anyhow::ensure!(
+            ordinary_path && !wide.iter().any(|&unit| matches!(unit, 0 | 42 | 63)),
+            "Windows Shell cannot safely recycle this path"
+        );
+        match scan::read_entry(path) {
+            Ok(entry) if entry.is_dir => anyhow::bail!("The path now points to a folder"),
+            Ok(_) => {
+                source.extend(wide);
+                source.push(0);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
     }
-    let path = std::path::absolute(path)?;
-    let ordinary_path = matches!(
-        path.components().next(),
-        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::UNC(..))
-    );
-    let mut source: Vec<u16> = path.as_os_str().encode_wide().collect();
-    anyhow::ensure!(
-        ordinary_path && !source.iter().any(|&unit| matches!(unit, 0 | 42 | 63)),
-        "Windows Shell cannot safely recycle this path"
-    );
-    match scan::read_entry(path) {
-        Ok(entry) if entry.is_dir => anyhow::bail!("The path now points to a folder"),
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-        Err(error) => return Err(error.into()),
+    if source.is_empty() {
+        return Ok(true);
     }
 
     // The Shell expects a double-NUL-terminated list of full paths.
-    source.extend([0, 0]);
+    source.push(0);
     let mut operation = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
         pFrom: source.as_ptr(),
@@ -2006,7 +2470,7 @@ fn recycle_file(path: &Path) -> anyhow::Result<bool> {
 }
 
 #[cfg(not(windows))]
-fn recycle_file(_path: &Path) -> anyhow::Result<bool> {
+fn recycle_files(_paths: &[PathBuf]) -> anyhow::Result<bool> {
     anyhow::bail!("Moving files to the Recycle Bin requires Windows");
 }
 
@@ -2542,5 +3006,192 @@ mod tests {
         assert_eq!(quote_windows_argument(r#"a\"b"#), r#""a\\\"b""#);
         assert_eq!(quote_windows_argument(""), r#""""#);
         assert_eq!(quote_windows_argument(r"a&b"), r"a&b");
+    }
+
+    #[test]
+    fn selection_merges_splits_and_iterates_ranges() {
+        let mut sel = Selection::default();
+        assert!(sel.is_empty());
+        sel.add_range(5, 2);
+        sel.add_range(6, 8);
+        sel.add_range(12, 15);
+        assert_eq!(sel.ranges, vec![(2, 8), (12, 15)]);
+        assert_eq!(sel.len(), 11);
+        assert!(sel.contains(5));
+        assert!(!sel.contains(10));
+
+        sel.toggle(5);
+        assert_eq!(sel.ranges, vec![(2, 4), (6, 8), (12, 15)]);
+        assert!(!sel.contains(5));
+
+        sel.select_range_to(10, false);
+        assert_eq!(sel.ranges, vec![(5, 10)]);
+        assert_eq!(sel.focus, Some(10));
+
+        sel.select_all(100);
+        assert_eq!(sel.ranges, vec![(0, 99)]);
+        assert_eq!(sel.len(), 100);
+        assert_eq!(sel.iter_rows().take(3).collect::<Vec<_>>(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn marquee_row_range_handles_bounds_and_blank_areas() {
+        let range = |x0, y0, x1, y1, total| {
+            marquee_row_range(Pos2::new(x0, y0), Pos2::new(x1, y1), 500.0, total)
+        };
+        assert_eq!(range(10.0, 0.0, 100.0, 10.0, 0), None);
+        assert_eq!(range(10.0, -30.0, 100.0, -1.0, 10), None);
+        assert_eq!(range(10.0, 190.0, 100.0, 240.0, 10), None);
+        assert_eq!(range(550.0, 10.0, 620.0, 100.0, 10), None);
+        assert_eq!(range(-50.0, 10.0, -1.0, 100.0, 10), None);
+        assert_eq!(range(550.0, 20.0, 480.0, 50.0, 10), Some((1, 2)));
+        assert_eq!(range(10.0, 0.0, 10.0, 0.0, 10), Some((0, 0)));
+        assert_eq!(range(10.0, 18.0, 100.0, 20.0, 10), Some((0, 1)));
+        assert_eq!(range(10.0, 150.0, 100.0, 250.0, 10), Some((7, 9)));
+        assert_eq!(range(10.0, -10.0, 100.0, 25.0, 10), Some((0, 1)));
+    }
+
+    #[test]
+    fn marquee_drag_in_egui_selects_rows() {
+        let entries: Vec<Entry> = (0..10)
+            .map(|i| Entry {
+                path: PathBuf::from(format!(r"C:\test\file_{i}.txt")),
+                is_dir: false,
+                size: Some(100 + i),
+                modified: None,
+                created: None,
+                attributes: None,
+            })
+            .collect();
+        let index = SearchIndex::new(entries, false);
+        let hits = index.ids_u32();
+        let mut selection = Selection::default();
+        let mut marquee = None;
+        let mut column_widths = [200.0, 200.0, 100.0, 120.0];
+        let icons = IconCache::new();
+        let mut date_labels = HashMap::new();
+        let palette = Palette::new(true);
+
+        let ctx = egui::Context::default();
+        let mut run_frame = |events: Vec<egui::Event>| -> Vec<(usize, usize)> {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+                events,
+                ..Default::default()
+            };
+            raw.time = Some(0.1);
+            let _ = ctx.run_ui(raw, |root_ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(root_ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let width = ui.available_width().max(column_widths.iter().sum());
+                        let no_drag_scroll = egui::scroll_area::ScrollSource {
+                            drag: egui::scroll_area::DragScroll::Never,
+                            ..Default::default()
+                        };
+                        egui::ScrollArea::horizontal()
+                            .auto_shrink([false, false])
+                            .scroll_source(no_drag_scroll)
+                            .show(ui, |ui| {
+                            ui.set_min_width(width);
+                            draw_table(
+                                ui,
+                                &index,
+                                &hits,
+                                &mut selection,
+                                &mut marquee,
+                                SortKey::Name,
+                                false,
+                                &palette,
+                                width,
+                                &mut column_widths,
+                                false,
+                                &icons,
+                                &mut date_labels,
+                            )
+                        });
+                });
+            });
+            selection.ranges.clone()
+        };
+
+        // Frame 0: initial layout
+        run_frame(vec![]);
+        let p_start = Pos2::new(100.0, HEADER_HEIGHT + 1.5 * ROW_STRIDE);
+        let p_end = Pos2::new(100.0, HEADER_HEIGHT + 4.5 * ROW_STRIDE);
+        // Frame 1: press primary at row 1
+        run_frame(vec![
+            egui::Event::PointerMoved(p_start),
+            egui::Event::PointerButton {
+                pos: p_start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        // Frame 2: drag to row 4
+        let dragging_ranges = run_frame(vec![egui::Event::PointerMoved(p_end)]);
+        assert_eq!(dragging_ranges, vec![(1, 4)], "while dragging");
+        // Frame 3: release at row 4
+        let released_ranges = run_frame(vec![egui::Event::PointerButton {
+            pos: p_end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(released_ranges, vec![(1, 4)], "after release");
+
+        // Frame 4-6: Ctrl+drag from row 6 to row 8 keeps (1, 4) and adds (6, 8)
+        let p_ctrl_start = Pos2::new(100.0, HEADER_HEIGHT + 6.5 * ROW_STRIDE);
+        let p_ctrl_end = Pos2::new(100.0, HEADER_HEIGHT + 8.5 * ROW_STRIDE);
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        run_frame(vec![
+            egui::Event::ModifiersChanged(ctrl),
+            egui::Event::PointerMoved(p_ctrl_start),
+            egui::Event::PointerButton {
+                pos: p_ctrl_start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: ctrl,
+            },
+        ]);
+        let ctrl_dragging = run_frame(vec![egui::Event::PointerMoved(p_ctrl_end)]);
+        assert_eq!(ctrl_dragging, vec![(1, 4), (6, 8)], "ctrl+drag");
+        let ctrl_released = run_frame(vec![
+            egui::Event::PointerButton {
+                pos: p_ctrl_end,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: ctrl,
+            },
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+        ]);
+        assert_eq!(ctrl_released, vec![(1, 4), (6, 8)], "ctrl+release");
+
+        // Frame 7-9: dragging purely in empty margin to the right of table_width (620.0) selects nothing
+        let p_margin_start = Pos2::new(660.0, HEADER_HEIGHT + 1.5 * ROW_STRIDE);
+        let p_margin_end = Pos2::new(720.0, HEADER_HEIGHT + 4.5 * ROW_STRIDE);
+        run_frame(vec![
+            egui::Event::PointerMoved(p_margin_start),
+            egui::Event::PointerButton {
+                pos: p_margin_start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let margin_dragging = run_frame(vec![egui::Event::PointerMoved(p_margin_end)]);
+        assert_eq!(margin_dragging, Vec::<(usize, usize)>::new(), "margin drag should not hit rows");
+        let margin_released = run_frame(vec![egui::Event::PointerButton {
+            pos: p_margin_end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(margin_released, Vec::<(usize, usize)>::new());
     }
 }
